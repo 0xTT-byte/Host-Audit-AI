@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+from urllib.parse import quote
 
 import host_audit_ai.engine.rules  # noqa: F401 Ensure RuleRegistry is populated
 from host_audit_ai import __version__
@@ -24,16 +26,22 @@ _SEVERITY_TO_LEVEL: dict[Severity, str] = {
 }
 
 
+def _encode_uri_path(raw_path: str) -> str:
+    collapsed = re.sub(r"/+", "/", raw_path).lstrip("/")
+    if not collapsed:
+        return "root-fs"
+    return quote(collapsed, safe="/.-_~")
+
+
 def _derive_artifact_uri(finding: Finding) -> str:
     for ev in finding.evidence:
         if ev.path:
-            cleaned = ev.path.lstrip("/")
-            return cleaned or "root-fs"
+            return _encode_uri_path(ev.path)
     target = finding.target.strip()
     if target.startswith("/"):
-        return target.lstrip("/") or "root-fs"
-    normalized = target.replace(":", "/").replace(" ", "_")
-    return f"host/{normalized}" if normalized else "host/unknown"
+        return _encode_uri_path(target)
+    normalized = re.sub(r"/+", "/", target.replace(":", "/").replace(" ", "_")).strip("/")
+    return f"host/{quote(normalized, safe='/.-_~')}" if normalized else "host/unknown"
 
 
 def _build_driver_rule(rule_id: str, sample_finding: Finding) -> dict[str, Any]:
@@ -106,7 +114,7 @@ def build_sarif(report: AuditReport) -> dict[str, Any]:
         if finding.drift_status == DriftStatus.WAIVED:
             result["suppressions"] = [
                 {
-                    "kind": "inSource",
+                    "kind": "external",
                     "justification": finding.waiver_reason or "Waived by policy",
                 }
             ]

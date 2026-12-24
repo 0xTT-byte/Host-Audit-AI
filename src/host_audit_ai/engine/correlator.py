@@ -150,8 +150,8 @@ def _build_public_listener_chains(
         priv_findings: list[Finding] = []
         path_findings: list[Finding] = []
         for f in active:
-            is_usr_priv = f.rule_id == "USR-001" and (
-                username == "root" or f.target == f"user:{username}"
+            is_usr_priv = (
+                f.rule_id == "USR-001" and bool(username) and (f.target == f"user:{username}")
             )
             is_sudo_priv = (
                 f.rule_id in ("PRV-001", "PRV-002")
@@ -377,7 +377,6 @@ def _build_container_chains(
     """Class 3: Container Escape / Host Compromise Chain."""
     chains: list[ExposureChain] = []
     fw_docker = [f for f in active if f.rule_id == "FW-002"]
-    exp_findings = [f for f in active if f.rule_id in ("EXP-001", "EXP-002")]
     docker_service = _match_service("dockerd", snapshot.services)
 
     # 3a. Exposed / world-writable container daemon socket (CNT-001)
@@ -421,14 +420,11 @@ def _build_container_chains(
     inst_by_name: dict[str, ContainerInstance] = {
         c.name: c for c in snapshot.containers.running_containers if c.name
     }
-    public_sockets = [s for s in snapshot.listening_sockets if _is_public_address(s.local_address)]
 
     for cname in sorted(workload_by_name):
         c_findings = workload_by_name[cname]
         c_inst = inst_by_name.get(cname)
         extra_links: list[Finding] = list(fw_docker)
-        if c_inst and c_inst.network_mode.lower() == "host":
-            extra_links.extend(exp_findings)
 
         linked = _dedup_findings(c_findings + extra_links)
         nodes = []
@@ -441,14 +437,11 @@ def _build_container_chains(
                     metadata={"chain": "DOCKER-USER"},
                 )
             )
-        elif c_inst and c_inst.network_mode.lower() == "host" and public_sockets:
-            first_sock = sorted(
-                public_sockets, key=lambda s: (s.local_port, s.local_address, s.protocol)
-            )[0]
+        elif c_inst and c_inst.network_mode.lower() == "host":
             nodes.append(
                 ExposureNode(
                     node_type="listener",
-                    label=f"{first_sock.local_address}:{first_sock.local_port}/{first_sock.protocol}",
+                    label="host_network_namespace",
                     metadata={"network_mode": "host"},
                 )
             )
@@ -501,9 +494,14 @@ def _build_container_chains(
 def _find_cron_for_finding(finding: Finding, crons: list[CronEntry]) -> CronEntry | None:
     if ":" in finding.target:
         source_file, _, user = finding.target.rpartition(":")
+        fallback: CronEntry | None = None
         for c in crons:
             if c.source_file == source_file and c.user == user:
-                return c
+                if c.command == finding.actual:
+                    return c
+                if fallback is None:
+                    fallback = c
+        return fallback
     return None
 
 
@@ -542,7 +540,11 @@ def _build_ioc_chains(
                 pf
                 for pf in priv_findings
                 if username
-                and (pf.target == f"user:{username}" or pf.target.startswith(f"sudoers:{username}"))
+                and (
+                    pf.target == f"user:{username}"
+                    or pf.target == f"sudoers:{username}"
+                    or pf.target.startswith(f"sudoers:{username}:")
+                )
             ]
             linked = _dedup_findings([f, *user_privs])
 
@@ -616,7 +618,9 @@ def _build_ioc_chains(
                 for pf in priv_findings
                 if cron_user
                 and (
-                    pf.target == f"user:{cron_user}" or pf.target.startswith(f"sudoers:{cron_user}")
+                    pf.target == f"user:{cron_user}"
+                    or pf.target == f"sudoers:{cron_user}"
+                    or pf.target.startswith(f"sudoers:{cron_user}:")
                 )
             ]
             linked = _dedup_findings([f, *matched_temp, *user_privs])

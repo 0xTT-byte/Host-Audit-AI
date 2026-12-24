@@ -28,7 +28,10 @@ def check_ssh_permit_root_login(snapshot: HostSnapshot, params: dict[str, Any]) 
     if snapshot.sshd_config is None:
         return findings
 
-    allowed = params.get("allowed_root_login", ["no", "prohibit-password"])
+    allowed = [
+        str(v).lower()
+        for v in params.get("allowed_root_login", ["no", "prohibit-password", "without-password"])
+    ]
     current = snapshot.sshd_config.permit_root_login.lower()
 
     if current not in allowed:
@@ -225,6 +228,32 @@ def check_ssh_forwarding(snapshot: HostSnapshot, params: dict[str, Any]) -> list
                 fingerprint=fp,
             )
         )
+
+    allow_tcp = params.get("allow_tcp_forwarding", True)
+    val_tcp = snapshot.sshd_config.raw_options.get("allowtcpforwarding", "yes").lower()
+    if not allow_tcp and val_tcp in ("yes", "true", "1", "all", "local", "remote"):
+        fp = compute_fingerprint("SSH-005", "sshd_config", "AllowTcpForwarding")
+        findings.append(
+            Finding(
+                rule_id="SSH-005",
+                title="SSH AllowTcpForwarding is enabled against baseline",
+                severity=Severity.LOW,
+                category="ssh",
+                target="sshd:AllowTcpForwarding",
+                key_attribute="AllowTcpForwarding",
+                expected="no",
+                actual=val_tcp,
+                evidence=[
+                    Evidence(
+                        source_section="sshd_effective",
+                        snippet=f"AllowTcpForwarding {val_tcp}",
+                    )
+                ],
+                cis_ref="5.2.6",
+                mitre_attack=["T1090"],
+                fingerprint=fp,
+            )
+        )
     return findings
 
 
@@ -244,8 +273,10 @@ def check_ssh_weak_options(snapshot: HostSnapshot, params: dict[str, Any]) -> li
         return findings
 
     raw = snapshot.sshd_config.raw_options
-    # Protocol 1 or PermitUserEnvironment yes or UsePAM no
-    if raw.get("protocol") == "1":
+    # Protocol 1 (including "1,2" / "2,1") or PermitUserEnvironment yes
+    proto_val = raw.get("protocol", "")
+    proto_versions = {tok.strip() for tok in proto_val.split(",") if tok.strip()}
+    if "1" in proto_versions:
         fp = compute_fingerprint("SSH-006", "sshd_config", "Protocol")
         findings.append(
             Finding(
@@ -348,7 +379,19 @@ def check_system_account_interactive_shell(
     snapshot: HostSnapshot, params: dict[str, Any]
 ) -> list[Finding]:
     findings: list[Finding] = []
-    interactive_shells = {"/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/bash", "/usr/bin/sh"}
+    interactive_shells = {
+        "/bin/bash",
+        "/bin/sh",
+        "/bin/zsh",
+        "/bin/dash",
+        "/bin/csh",
+        "/bin/ksh",
+        "/usr/bin/bash",
+        "/usr/bin/sh",
+        "/usr/bin/zsh",
+        "/usr/bin/dash",
+        "/usr/bin/fish",
+    }
 
     for user in snapshot.users:
         # System accounts: non-root with UID < 1000

@@ -191,7 +191,11 @@ def collect(
     typer.echo(diag, err=True)
 
     if out is not None:
-        save_capture(raw_bytes, envelope, out, fmt=fmt)
+        try:
+            save_capture(raw_bytes, envelope, out, fmt=fmt)
+        except OSError as e:
+            typer.secho(f"Failed to write output file '{out}': {e}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from e
         typer.echo(f"[host-audit] Saved {fmt} to {out}", err=True)
     else:
         if fmt == "envelope":
@@ -353,6 +357,8 @@ def scan(
 ) -> None:
     """Parse raw envelope, evaluate baseline policy, and generate audit findings."""
     effective_format = "json" if json_output else format_opt.strip().lower()
+    if effective_format == "md":
+        effective_format = "markdown"
     valid_scan_formats = ("rich", *SUPPORTED_EXPORT_FORMATS)
     if effective_format not in valid_scan_formats:
         typer.secho(
@@ -427,19 +433,23 @@ def scan(
         raise typer.Exit(code=1) from e
 
     # 6. Output handling
-    if effective_format == "rich":
-        if out is not None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(export_json(report), encoding="utf-8")
-            typer.echo(f"[host-audit] Saved AuditReport JSON to {out}", err=True)
-        _render_scan_rich(report, len(snapshot.parse_warnings))
-    else:
-        rendered = export_report(report, effective_format, snapshot=snapshot)
-        if out is not None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(rendered, encoding="utf-8")
-            typer.echo(f"[host-audit] Saved {effective_format} output to {out}", err=True)
-        typer.echo(rendered)
+    try:
+        if effective_format == "rich":
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(export_json(report), encoding="utf-8")
+                typer.echo(f"[host-audit] Saved AuditReport JSON to {out}", err=True)
+            _render_scan_rich(report, len(snapshot.parse_warnings))
+        else:
+            rendered = export_report(report, effective_format, snapshot=snapshot)
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(rendered, encoding="utf-8")
+                typer.echo(f"[host-audit] Saved {effective_format} output to {out}", err=True)
+            typer.echo(rendered)
+    except OSError as e:
+        typer.secho(f"Failed to write output file '{out}': {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from e
 
     # 7. Exit code gate evaluation
     threshold_weight = _FAIL_ON_WEIGHTS[fail_on.lower()]
@@ -824,7 +834,7 @@ def export(
         ),
     ] = None,
 ) -> None:
-    """Export an audit report to JSON, SARIF 2.1.0, Markdown, or AI Bundle."""
+    """Export an audit report to JSON, SARIF 2.1.0, Markdown, HTML, or AI Bundle."""
     if (run_id is None and input_file is None) or (run_id is not None and input_file is not None):
         typer.secho(
             "Error: Provide either a <run_id> argument or --input <report.json> (not both).",
@@ -845,6 +855,7 @@ def export(
 
     try:
         snapshot = None
+        triage_runs = None
         if input_file is not None:
             if not input_file.is_file():
                 typer.secho(
@@ -866,11 +877,13 @@ def export(
                     raise typer.Exit(code=1)
                 report = loaded_report
                 snapshot = store.get_snapshot(run_id)
+                triage_runs = store.get_triage_runs(run_id)
 
         rendered = export_report(
             report,
             norm_fmt,
             snapshot=snapshot,
+            triage_runs=triage_runs,
             redact=redact,
             max_findings=max_findings,
         )
@@ -881,8 +894,12 @@ def export(
         raise typer.Exit(code=1) from e
 
     if out is not None:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(rendered, encoding="utf-8")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(rendered, encoding="utf-8")
+        except OSError as e:
+            typer.secho(f"Failed to write output file '{out}': {e}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from e
         typer.echo(f"[host-audit] Exported {norm_fmt} to {out}", err=True)
     else:
         typer.echo(rendered)
@@ -974,6 +991,15 @@ def triage(
             help="Pause for human confirmation at Stage 3 remediation builder.",
         ),
     ] = True,
+    max_findings: Annotated[
+        int,
+        typer.Option(
+            "--max-findings",
+            min=1,
+            max=200,
+            help="Maximum active findings included in the Stage 1 AI bundle.",
+        ),
+    ] = 30,
     dry_run_sanitizer: Annotated[
         bool,
         typer.Option(
@@ -1116,6 +1142,7 @@ def triage(
             enable_web_research=not no_web,
             skills_dir=skills_dir,
             human_input=human_input,
+            max_findings=max_findings,
         )
         triage_report = run_triage_pipeline(report=report, snapshot=snapshot, options=options)
 
@@ -1218,12 +1245,20 @@ def init_target(
         raise typer.Exit(code=1) from e
 
     if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        wrapper_out = out_dir / "host-audit-wrapper.sh"
-        entry_out = out_dir / "authorized_keys.entry"
-        wrapper_out.write_text(bundle.wrapper_script, encoding="utf-8")
-        wrapper_out.chmod(0o755)
-        entry_out.write_text(bundle.authorized_keys_entry + "\n", encoding="utf-8")
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            wrapper_out = out_dir / "host-audit-wrapper.sh"
+            entry_out = out_dir / "authorized_keys.entry"
+            wrapper_out.write_text(bundle.wrapper_script, encoding="utf-8")
+            wrapper_out.chmod(0o755)
+            entry_out.write_text(bundle.authorized_keys_entry + "\n", encoding="utf-8")
+        except OSError as e:
+            typer.secho(
+                f"Failed to write provisioning bundle to '{out_dir}': {e}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1) from e
 
     if json_output:
         payload = {
@@ -1250,7 +1285,7 @@ def init_target(
             f"{out_dir / 'authorized_keys.entry'}"
         )
     console.print("\n[bold]authorized_keys entry:[/bold]")
-    console.print(bundle.authorized_keys_entry)
+    typer.echo(bundle.authorized_keys_entry)
     console.print(f"\n{bundle.instructions}")
 
 

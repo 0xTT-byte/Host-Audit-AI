@@ -6,3 +6,4 @@ temperature: 0.1
 stream: false
 max_iter: 3
 allow_delegation: false
+reasoning_effort: "none"

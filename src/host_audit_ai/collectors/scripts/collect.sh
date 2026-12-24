@@ -49,6 +49,8 @@ run_section() {
 
     # Execute command, stream stdout through truncation cap, and capture stderr + exit code
     # Zero disk writes: all stream routing uses file descriptors in memory
+    local exit_tag="__${HOST_AUDIT_BOUNDARY}_EXIT__:"
+    local trunc_tag="__${HOST_AUDIT_BOUNDARY}_TRUNCATED__:"
     exec 3>&1
     local err_and_code
     err_and_code=$(
@@ -57,16 +59,18 @@ run_section() {
                 {
                     "$@"
                 } 2>&5 1>&4
-                printf '\n__EXIT__:%d\n' "$?" >&5
+                printf '\n%s%d\n' "$exit_tag" "$?" >&5
             } 4>&1 | {
                 local out_chunk
-                out_chunk=$(head -c "$((max_bytes + 1))")
+                # Append sentinel 'X' before stripping so trailing newlines are preserved
+                out_chunk=$(head -c "$((max_bytes + 1))"; printf 'X')
+                out_chunk="${out_chunk%X}"
                 if [ "${#out_chunk}" -gt "$max_bytes" ]; then
                     printf '%s' "${out_chunk:0:$max_bytes}" >&3
-                    printf '\n__TRUNCATED__:1\n' >&5
+                    printf '\n%s1\n' "$trunc_tag" >&5
                 else
                     printf '%s' "$out_chunk" >&3
-                    printf '\n__TRUNCATED__:0\n' >&5
+                    printf '\n%s0\n' "$trunc_tag" >&5
                 fi
             }
         } 5>&1
@@ -75,13 +79,19 @@ run_section() {
 
     local exit_code=0 truncated=0 stderr_content=""
     case "$err_and_code" in
-        *__TRUNCATED__:1*) truncated=1 ;;
+        *"${trunc_tag}1"*) truncated=1 ;;
         *) truncated=0 ;;
     esac
-    if [[ "$err_and_code" =~ __EXIT__:([0-9]+) ]]; then
-        exit_code="${BASH_REMATCH[1]}"
+    local exit_lines
+    exit_lines=$(printf '%s\n' "$err_and_code" | grep -oE "${exit_tag}[0-9]+" | tail -n 1 || true)
+    if [ -n "$exit_lines" ]; then
+        exit_code="${exit_lines#"$exit_tag"}"
     fi
-    stderr_content=$(printf '%s' "$err_and_code" | sed -e 's/__EXIT__:[0-9]*//g' -e 's/__TRUNCATED__:[0-9]*//g')
+    # When head -c caps large stdout early, upstream may receive SIGPIPE (141)
+    if [ "$truncated" -eq 1 ] && [ "$exit_code" -eq 141 ]; then
+        exit_code=0
+    fi
+    stderr_content=$(printf '%s' "$err_and_code" | sed -e "s/${exit_tag}[0-9]*//g" -e "s/${trunc_tag}[0-9]*//g")
     stderr_content="${stderr_content#$'\n'}"
     stderr_content="${stderr_content%$'\n'}"
 
@@ -139,10 +149,6 @@ collect_sshd_effective() {
     if command -v sshd >/dev/null 2>&1; then
         sshd -T 2>/dev/null || true
     fi
-    if [ -f /etc/ssh/sshd_config ]; then
-        echo "### FILE: /etc/ssh/sshd_config"
-        cat /etc/ssh/sshd_config 2>/dev/null || true
-    fi
     if [ -d /etc/ssh/sshd_config.d ]; then
         for f in /etc/ssh/sshd_config.d/*.conf; do
             if [ -f "$f" ]; then
@@ -150,6 +156,10 @@ collect_sshd_effective() {
                 cat "$f" 2>/dev/null || true
             fi
         done
+    fi
+    if [ -f /etc/ssh/sshd_config ]; then
+        echo "### FILE: /etc/ssh/sshd_config"
+        cat /etc/ssh/sshd_config 2>/dev/null || true
     fi
 }
 
@@ -162,11 +172,7 @@ collect_listening_sockets() {
 }
 
 collect_processes() {
-    if ps -eo pid,ppid,user:32,uid,euid,comm,args --no-headers >/dev/null 2>&1; then
-        ps -eo pid,ppid,user:32,uid,euid,comm,args --no-headers 2>/dev/null || true
-    else
-        ps -ef 2>/dev/null || true
-    fi
+    ps -eo pid,ppid,user:32,uid,euid,comm,args --no-headers 2>/dev/null || ps -ef 2>/dev/null || true
 }
 
 collect_systemd_units() {

@@ -165,7 +165,7 @@ def test_parse_systemd_and_cron() -> None:
     assert len(crons) == 2
     assert crons[0].user == "root"
     assert crons[0].source_file == "/etc/crontab"
-    assert crons[1].user == "current_user"
+    assert crons[1].user == "alice"
     assert crons[1].source_file == "/var/spool/cron/crontabs/alice"
 
 
@@ -281,11 +281,13 @@ def test_parse_containers_ioc_and_auth() -> None:
     ]
 
     auth = parse_auth_logs(
-        "Failed password for root from 1.2.3.4\nAccepted publickey for ubuntu from 1.2.3.5\n",
+        "Failed password for root from 1.2.3.4\n"
+        "Accepted publickey for ubuntu from 1.2.3.5\n"
+        "Accepted publickey for root from 1.2.3.6\n",
         warnings,
     )
     assert auth.failed_logins == 1
-    assert auth.accepted_logins == 1
+    assert auth.accepted_logins == 2
     assert auth.root_logins == 1
 
 
@@ -319,3 +321,143 @@ def test_parse_envelope_fixtures_end_to_end(
         assert snapshot.firewall is not None
         assert snapshot.firewall.backend == "nftables"
         assert snapshot.firewall.active is True
+
+
+def test_phase1_parser_regression_edge_cases() -> None:
+    """Regression tests for real-host parser edge cases fixed in v1.1.0 Phase 1."""
+    from datetime import UTC, datetime
+
+    warnings: list[ParseWarning] = []
+
+    # 1. parse_cron: ignores ls -la block, handles multi-token spool commands and @reboot
+    cron_raw = (
+        "=== CRON SPOOLS AND DIRECTORIES ===\n"
+        "-rw-r--r-- 1 root root 1042 Nov 24 12:00 /etc/crontab\n"
+        "### FILE: /etc/cron.d/persist\n"
+        "@reboot root /tmp/beacon.sh --daemon\n"
+        "### SPOOL: /var/spool/cron/crontabs/bob\n"
+        "*/5 * * * * /usr/bin/python3 /tmp/task.py --flag\n"
+        "@daily /usr/local/bin/cleanup.sh\n"
+    )
+    crons = parse_cron(cron_raw, warnings)
+    assert len(crons) == 3
+    assert crons[0].schedule == "@reboot"
+    assert crons[0].user == "root"
+    assert crons[0].command == "/tmp/beacon.sh --daemon"  # noqa: S108
+    assert crons[1].user == "bob"
+    assert crons[1].command == "/usr/bin/python3 /tmp/task.py --flag"
+    assert crons[2].schedule == "@daily"
+    assert crons[2].user == "bob"
+
+    # 2. parse_systemd_units: preserves failed units prefixed with '*' or '●'
+    units = parse_systemd_units(
+        "=== ACTIVE UNITS ===\n* broken.service loaded failed failed Broken Service\n",
+        warnings,
+    )
+    assert len(units) == 1
+    assert units[0].name == "broken.service"
+    assert units[0].active_state == "failed"
+
+    # 3. parse_sshd: defaults PasswordAuthentication=True, drop-in overrides main, ignores Match
+    sshd_raw = (
+        "### FILE: /etc/ssh/sshd_config\n"
+        "PasswordAuthentication=no\n"
+        "Match User backup\n"
+        "  PermitRootLogin yes\n"
+        "### FILE: /etc/ssh/sshd_config.d/50-cloud-init.conf\n"
+        "PasswordAuthentication yes\n"
+    )
+    sshd_cfg = parse_sshd(sshd_raw, warnings)
+    assert sshd_cfg.password_authentication is True
+    assert sshd_cfg.permit_root_login == "unknown"  # Match block did not leak
+    assert parse_sshd("", warnings).password_authentication is True
+
+    # 4. parse_firewall: 2-line DOCKER-USER bypass & inactive UFW with empty nftables
+    fw_2line = parse_firewall(
+        "=== NFTABLE RULESET ===\n"
+        "table ip nat {\n"
+        "  chain POSTROUTING {\n"
+        "    type nat hook postrouting priority 100; policy accept;\n"
+        "  }\n"
+        "}\n"
+        "=== UFW STATUS ===\nStatus: inactive\n"
+        "=== IPTABLES DOCKER-USER CHAIN ===\n"
+        "-N DOCKER-USER\n"
+        "-A DOCKER-USER -j RETURN\n",
+        warnings,
+    )
+    assert fw_2line.active is False
+    assert fw_2line.backend == "ufw"
+    assert fw_2line.docker_user_bypasses is True
+
+    # 5. parse_containers & parse_ioc_surface: --mount, containerd.sock, /var/tmp, SUID, auth_keys
+    c_state = parse_containers(
+        "=== RUNTIME SOCKETS ===\n"
+        "srw-rw---- 1 root root 0 Nov 24 10:00 /run/containerd/containerd.sock\n"
+        "=== DOCKER INSPECT ===\n"
+        '[{"Id":"111122223333","Name":"/app","Config":{"Image":"alpine"},'
+        '"HostConfig":{"Mounts":[{"Type":"bind","Source":"/etc/shadow","Target":"/s"}]}}]\n',
+        warnings,
+    )
+    assert "/run/containerd/containerd.sock" in c_state.socket_paths
+    assert c_state.running_containers[0].mounts == ["/etc/shadow"]
+
+    ioc = parse_ioc_surface(
+        "=== TEMPORARY AND SHARED MEMORY DIRECTORIES ===\n"
+        "/var/tmp:\n"
+        "-rwsr-xr-x 1 root root 100 Nov 24 12:00 suid_dropper\n"
+        "=== PRELOAD AND BOOTSTRAP HOOKS ===\n"
+        "/tmp/hook1\n"
+        "/lib/hook2.so\n"
+        "=== SSH AUTHORIZED KEYS FILES ===\n"
+        "600 0:0 /root/.ssh/authorized_keys\n",
+        warnings,
+    )
+    assert "/var/tmp/suid_dropper" in ioc.temp_executables  # noqa: S108
+    assert ioc.ld_preload_contents == "/tmp/hook1\n/lib/hook2.so"  # noqa: S108
+    assert len(ioc.authorized_keys_files) == 1
+    assert ioc.authorized_keys_files[0].path == "/root/.ssh/authorized_keys"
+
+    # 6. parse_listening_sockets (%iface) & parse_processes (ps -ef fallback)
+    socks = parse_listening_sockets(
+        'tcp LISTEN 0 128 0.0.0.0%eth0:8080 0.0.0.0:* users:(("app",pid=42,fd=3))\n',
+        warnings,
+    )
+    assert socks[0].local_address == "0.0.0.0"  # noqa: S104
+    assert socks[0].interface == "eth0"
+
+    procs = parse_processes(
+        "root 123 1 0 10:00 ? 00:00:01 /usr/sbin/sshd -D\n",
+        warnings,
+    )
+    assert len(procs) == 1
+    assert procs[0].user == "root"
+    assert procs[0].pid == 123
+
+    # 7. parse_sudoers: no run_as, CIDR host, inline comment ignored
+    sudo_rules = parse_sudoers(
+        "alice 10.0.0.0/24 = NOPASSWD: ALL\nbob ALL=(ALL) /usr/bin/id # NOPASSWD: not really\n",
+        warnings,
+    )
+    assert len(sudo_rules) == 2
+    assert sudo_rules[0].user_or_group == "alice"
+    assert sudo_rules[0].nopasswd is True
+    assert sudo_rules[1].user_or_group == "bob"
+    assert sudo_rules[1].nopasswd is False
+
+    # 8. parse_os_meta (Alpine + real uptime) & parse_packages (Alpine apk with -<digit>)
+    meta = parse_os_meta(
+        'PRETTY_NAME="Alpine Linux v3.20"\n'
+        "Linux alpine-box 6.6.10-0-virt #1-Alpine SMP x86_64 Linux\n"
+        "2026-11-24 10:00:00\n",
+        warnings,
+        collected_at=datetime(2026, 11, 24, 12, 30, 0, tzinfo=UTC),
+    )
+    assert meta.hostname == "alpine-box"
+    assert meta.architecture == "x86_64"
+    assert meta.uptime_seconds == 9000.0
+
+    pkgs = parse_packages("linux-6.6-6.6.10-r0 x86_64 {linux}\n", warnings)
+    assert len(pkgs) == 1
+    assert pkgs[0].name == "linux-6.6"
+    assert pkgs[0].version == "6.6.10-r0"

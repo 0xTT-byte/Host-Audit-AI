@@ -161,7 +161,7 @@ class AuditStore:
                 "SELECT created_at FROM runs WHERE run_id = ?",
                 (candidate,),
             ).fetchone()
-            if row is None:
+            if row is None or str(row["created_at"]) == created_iso:
                 return candidate
             suffix += 1
 
@@ -210,12 +210,22 @@ class AuditStore:
 
             self.conn.execute(
                 """
-                INSERT OR REPLACE INTO runs (
+                INSERT INTO runs (
                     run_id, host_id, hostname, created_at, baseline_name,
                     degraded_mode, snapshot_hash, total_findings,
                     exposure_chain_count, report_json
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    host_id = excluded.host_id,
+                    hostname = excluded.hostname,
+                    created_at = excluded.created_at,
+                    baseline_name = excluded.baseline_name,
+                    degraded_mode = excluded.degraded_mode,
+                    snapshot_hash = excluded.snapshot_hash,
+                    total_findings = excluded.total_findings,
+                    exposure_chain_count = excluded.exposure_chain_count,
+                    report_json = excluded.report_json
                 """,
                 (
                     persisted_report.run_id,

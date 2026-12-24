@@ -22,7 +22,8 @@ from host_audit_ai.models.snapshot import HostSnapshot
 def check_deleted_binary_execution(snapshot: HostSnapshot, params: dict[str, Any]) -> list[Finding]:
     findings: list[Finding] = []
     for proc in snapshot.ioc.deleted_binary_processes:
-        fp = compute_fingerprint("IOC-001", f"proc:{proc.pid}:{proc.command}", "deleted_binary")
+        norm_cmd = proc.command.replace("(deleted)", "").strip()
+        fp = compute_fingerprint("IOC-001", f"proc:{proc.user}:{norm_cmd}", "deleted_binary")
         findings.append(
             Finding(
                 rule_id="IOC-001",

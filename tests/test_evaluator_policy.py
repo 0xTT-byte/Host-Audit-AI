@@ -143,3 +143,56 @@ def test_evaluator_determinism() -> None:
     assert rep1.run_id == rep2.run_id
     assert rep1.summary == rep2.summary
     assert [f.model_dump() for f in rep1.findings] == [f.model_dump() for f in rep2.findings]
+
+
+def test_phase2_policy_validation_and_duplicate_waivers(tmp_path: Path) -> None:
+    """Verify empty YAML sections, strict schema validation on merge, and active waiver priority."""
+    from pydantic import ValidationError
+
+    from host_audit_ai.engine.policy import load_baseline, load_waivers
+    from host_audit_ai.models.policy import WaiverRule
+
+    # Empty rules/params YAML sections must not crash
+    empty_rules = tmp_path / "empty_rules.yaml"
+    empty_rules.write_text("name: custom\nrules:\n", encoding="utf-8")
+    merged = load_baseline(empty_rules, merge_with_default=True)
+    assert merged.name == "custom"
+    assert "SSH-001" in merged.rules
+
+    # Typo in merged baseline must fail Pydantic extra="forbid" validation
+    bad_baseline = tmp_path / "bad_baseline.yaml"
+    bad_baseline.write_text("rules:\n  SSH-001:\n    enable: false\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_baseline(bad_baseline, merge_with_default=True)
+
+    # Malformed waivers YAML must raise ValueError instead of silently returning []
+    bad_waiver = tmp_path / "bad_waivers.yaml"
+    bad_waiver.write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected mapping"):
+        load_waivers(bad_waiver)
+
+    # Duplicate waivers for same fingerprint: active waiver wins over expired waiver
+    raw_bytes = (FIXTURES_DIR / "ubuntu_vulnerable.raw").read_bytes()
+    snapshot = parse_envelope(decode_envelope(raw_bytes))
+    baseline = load_default_baseline()
+    initial = evaluate(snapshot, baseline, as_of=date(2026, 11, 24))
+    target_f = initial.findings[0]
+
+    waivers = [
+        WaiverRule(
+            fingerprint=target_f.fingerprint,
+            owner="secops",
+            reason="Renewed active waiver",
+            expires_at=date(2026, 12, 31),
+        ),
+        WaiverRule(
+            fingerprint=target_f.fingerprint,
+            owner="secops",
+            reason="Old expired waiver appearing later",
+            expires_at=date(2026, 10, 1),
+        ),
+    ]
+    rep = evaluate(snapshot, baseline, waivers=waivers, as_of=date(2026, 11, 24))
+    by_fp = {f.fingerprint: f for f in rep.findings}
+    assert by_fp[target_f.fingerprint].drift_status == DriftStatus.WAIVED
+    assert by_fp[target_f.fingerprint].waiver_reason == "Renewed active waiver"

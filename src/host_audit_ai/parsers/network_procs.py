@@ -71,6 +71,11 @@ def parse_listening_sockets(raw_text: str, warnings: list[ParseWarning]) -> list
         except ValueError:
             continue
 
+        iface: str | None = None
+        if "%" in raw_addr:
+            raw_addr, iface = raw_addr.split("%", 1)
+            iface = iface or None
+
         addr = normalize_address(raw_addr)
 
         # Extract pid and process name from process_part
@@ -97,7 +102,7 @@ def parse_listening_sockets(raw_text: str, warnings: list[ParseWarning]) -> list
                 local_port=port,
                 pid=pid,
                 process_name=pname,
-                interface=None,
+                interface=iface,
             )
         )
 
@@ -113,18 +118,27 @@ def parse_processes(raw_text: str, warnings: list[ParseWarning]) -> list[Process
         if not line or line.startswith("PID") or line.startswith("UID"):
             continue
 
-        parts = line.split(None, 6)
+        # Primary format: ps -eo pid,ppid,user:32,uid,euid,comm,args --no-headers
+        # Fallback format: ps -ef (UID PID PPID C STIME TTY TIME CMD)
+        parts = line.split(None, 7)
         if len(parts) < 6:
             continue
 
-        try:
+        if parts[0].isdigit():
             pid = int(parts[0])
             ppid = int(parts[1]) if parts[1].isdigit() else None
-        except ValueError:
+            user = parts[2]
+            # Re-split with maxsplit=6 so args aren't split further
+            eo_parts = line.split(None, 6)
+            cmd = eo_parts[6] if len(eo_parts) > 6 else eo_parts[5]
+        elif len(parts) >= 8 and parts[1].isdigit():
+            # ps -ef fallback
+            user = parts[0]
+            pid = int(parts[1])
+            ppid = int(parts[2]) if parts[2].isdigit() else None
+            cmd = parts[7]
+        else:
             continue
-
-        user = parts[2]
-        cmd = parts[6] if len(parts) > 6 else parts[5]
 
         deleted_binary = "(deleted)" in cmd or "[deleted]" in cmd
 

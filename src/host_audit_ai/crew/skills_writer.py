@@ -83,15 +83,24 @@ class JailedSkillsWriter:
             raise SkillsWriterError(f"Subdirectory writes are disallowed: '{clean_name}'")
 
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(candidate, flags, 0o644)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(encoded)
-        except Exception:
-            raise
+            fd = os.open(candidate, flags, 0o644)
+        except OSError as e:
+            raise SkillsWriterError(f"Refused to open target '{clean_name}': {e}") from e
 
-        if os.name == "posix":
-            os.chmod(candidate, 0o644)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o644)
+            fh = os.fdopen(fd, "wb")
+        except OSError as e:
+            os.close(fd)
+            raise SkillsWriterError(f"Failed to prepare target '{clean_name}': {e}") from e
+
+        try:
+            with fh:
+                fh.write(encoded)
+        except OSError as e:
+            raise SkillsWriterError(f"Failed to write target '{clean_name}': {e}") from e
 
         digest = hashlib.sha256(encoded).hexdigest()
         artifact = RemediationArtifact(

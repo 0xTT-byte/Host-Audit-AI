@@ -96,6 +96,11 @@ def vuln_container(
     docker = _docker_bin()
     assert docker is not None
 
+    # Preserve Playwright browser cache path before isolating HOME for SSH known_hosts
+    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+        monkeypatch.setenv(
+            "PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache" / "ms-playwright")
+        )
     home_dir = tmp_path / "home"
     (home_dir / ".ssh").mkdir(parents=True, mode=0o700)
     monkeypatch.setenv("HOME", str(home_dir))
@@ -212,7 +217,11 @@ def test_e2e_live_ssh_audit_drift_wrapper_and_sanitizer(
     report2_path = tmp_path / "report2.json"
     sarif_path = tmp_path / "results.sarif"
     target_uri = f"ssh://audituser@127.0.0.1:{vuln_container.ssh_port}"
-    env_vars = {"HOME": str(vuln_container.home_dir), "PATH": os.environ.get("PATH", "")}
+    env_vars = {
+        "HOME": str(vuln_container.home_dir),
+        "PATH": os.environ.get("PATH", ""),
+        "HOST_AUDIT_LLM_MAX_ITER": "2",
+    }
 
     # 1. Live SSH deterministic scan via ephemeral collect.sh
     scan1 = runner.invoke(
@@ -402,3 +411,298 @@ def test_e2e_live_ssh_audit_drift_wrapper_and_sanitizer(
     for sensitive in ("audituser", "devuser", "auditmcp", report1.hostname.lower()):
         if sensitive not in ("localhost", "unknown"):
             assert sensitive not in serialized, f"Leaked '{sensitive}' in sanitizer output"
+
+
+@pytest.mark.e2e
+def test_e2e_live_crewai_triage_with_audit_ssh_mcp(
+    vuln_container: RunningVulnTarget,
+    tmp_path: Path,
+) -> None:
+    """Verify full CrewAI 3-stage pipeline against live Docker host via real audit-ssh FastMCP."""
+    pytest.importorskip("crewai")
+    pytest.importorskip("mcp")
+
+    from host_audit_ai.crew.mcp_tools import SSHServerConfig
+    from host_audit_ai.crew.pipeline import TriagePipelineOptions, run_triage_pipeline
+    from host_audit_ai.models.triage import LLMConfig
+    from host_audit_ai.storage.db import AuditStore
+
+    runner = CliRunner()
+    db_path = tmp_path / "crew_e2e.db"
+    report_path = tmp_path / "scan_report.json"
+    skills_dir = tmp_path / "skills"
+    target_uri = f"ssh://audituser@127.0.0.1:{vuln_container.ssh_port}"
+    env_vars = {
+        "HOME": str(vuln_container.home_dir),
+        "PATH": os.environ.get("PATH", ""),
+        "HOST_AUDIT_LLM_MAX_ITER": "2",
+    }
+
+    # 1. Capture live scan into SQLite
+    scan_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--target",
+            target_uri,
+            "--identity",
+            str(vuln_container.audituser_key),
+            "--accept-new-host-key",
+            "--db",
+            str(db_path),
+            "--format",
+            "json",
+            "--out",
+            str(report_path),
+        ],
+        env=env_vars,
+    )
+    assert scan_res.exit_code == 2, scan_res.output
+    report = AuditReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+
+    with AuditStore(db_path=db_path) as store:
+        snapshot = store.get_snapshot(report.run_id)
+    assert snapshot is not None
+
+    ssh001 = next(f for f in report.findings if f.rule_id == "SSH-001")
+    stages_seen: list[str] = []
+
+    def _live_tool_runner(stage_name: str, crew: object) -> str:
+        stages_seen.append(stage_name)
+        agents = getattr(crew, "agents", [])
+        assert len(agents) == 1
+        tools_by_name = {getattr(t, "name", ""): t for t in (getattr(agents[0], "tools", []) or [])}
+
+        if stage_name == "stage1_host_inspector":
+            # Exercise real audit-ssh FastMCP tools over SSH forced-command wrapper
+            assert "ping_target" in tools_by_name
+            assert "read_config_snippet" in tools_by_name
+            ping_out = str(tools_by_name["ping_target"].run())
+            assert "host-audit-wrapper:ok" in ping_out
+            cfg_out = str(
+                tools_by_name["read_config_snippet"].run(
+                    path="/etc/ssh/sshd_config", start_line=1, max_lines=40
+                )
+            )
+            assert "PermitRootLogin yes" in cfg_out
+            return json.dumps(
+                {
+                    "items": [
+                        {
+                            "finding_fingerprint": ssh001.fingerprint,
+                            "verified": True,
+                            "live_observation": "Confirmed PermitRootLogin yes via audit-ssh MCP",
+                            "confidence": "high",
+                        }
+                    ]
+                }
+            )
+
+        if stage_name == "stage3_playbook_builder":
+            assert "write_remediation_skill" in tools_by_name
+            tools_by_name["write_remediation_skill"].run(
+                filename="harden-ssh.sh",
+                content="#!/usr/bin/env bash\nset -euo pipefail\necho 'Harden sshd_config'\n",
+                summary="Disable PermitRootLogin and PasswordAuthentication",
+            )
+            return (
+                "<think>Verified live SSH exposure</think>\n"
+                "```bash\nsshd -t\n```\n"
+                + json.dumps(
+                    {
+                        "executive_summary": "Live SSH root login verified and draft script saved.",
+                        "artifacts": [
+                            {
+                                "filename": "harden-ssh.sh",
+                                "language": "bash",
+                                "summary": "Disable PermitRootLogin and PasswordAuthentication",
+                                "approved": False,
+                            }
+                        ],
+                    }
+                )
+            )
+
+        raise AssertionError(f"Unexpected stage: {stage_name}")
+
+    # 2. Run 3-stage pipeline with real SSH MCP (Stage 1), real sanitizer, no-web, real skills tool
+    options = TriagePipelineOptions(
+        llm_config=LLMConfig(model="openai/gpt-4o", base_url=None, api_key="test-key"),
+        ssh_config=SSHServerConfig(
+            target=f"ssh://auditmcp@127.0.0.1:{vuln_container.ssh_port}",
+            identity_file=vuln_container.auditmcp_key,
+            known_hosts_policy="accept-new",
+        ),
+        enable_web_research=False,
+        skills_dir=skills_dir,
+        human_input=False,
+    )
+    triage_report = run_triage_pipeline(
+        report=report,
+        snapshot=snapshot,
+        options=options,
+        crew_runner=_live_tool_runner,
+    )
+
+    assert stages_seen == ["stage1_host_inspector", "stage3_playbook_builder"]
+    assert len(triage_report.verified_evidence) == 1
+    assert triage_report.verified_evidence[0].verified is True
+    assert len(triage_report.artifacts) == 1
+
+    artifact = triage_report.artifacts[0]
+    assert artifact.filename == "harden-ssh.sh"
+    assert artifact.approved is False
+    assert artifact.sha256 is not None
+    written_file = skills_dir / "harden-ssh.sh"
+    assert written_file.is_file()
+    assert (written_file.stat().st_mode & 0o777) == 0o644
+
+    # 3. Persist triage and verify re-saving parent run does not cascade-delete triage_runs
+    with AuditStore(db_path=db_path) as store:
+        store.save_triage(triage_report)
+        store.save_run(report, snapshot=None)
+        persisted = store.get_triage_runs(report.run_id)
+        assert len(persisted) == 1
+        assert persisted[0].artifacts[0].sha256 == artifact.sha256
+
+
+def _ollama_default_model_available() -> str | None:
+    """Return an available local Ollama model tag if local Ollama daemon is up."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=3) as resp:  # noqa: S310
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+    models = payload.get("models") or []
+    for entry in models:
+        if isinstance(entry, dict) and entry.get("name"):
+            return f"ollama/{entry['name']}"
+    return None
+
+
+@pytest.mark.e2e
+def test_e2e_live_ollama_crewai_triage_and_playwright_html(
+    vuln_container: RunningVulnTarget,
+    tmp_path: Path,
+) -> None:
+    """Full unmocked E2E: Docker SSH scan -> live local Ollama CrewAI triage -> Playwright HTML."""
+    pytest.importorskip("crewai")
+    pytest.importorskip("mcp")
+    pw = pytest.importorskip("playwright.sync_api")
+
+    ollama_model = _ollama_default_model_available()
+    if ollama_model is None:
+        pytest.skip("Local Ollama server with a loaded model is not running on 127.0.0.1:11434")
+
+    runner = CliRunner()
+    db_path = tmp_path / "live_ollama_e2e.db"
+    scan_json = tmp_path / "scan.json"
+    triage_json = tmp_path / "triage.json"
+    html_out = tmp_path / "live_report.html"
+    skills_dir = tmp_path / "skills"
+    env_vars = {
+        "HOME": str(vuln_container.home_dir),
+        "PATH": os.environ.get("PATH", ""),
+        "HOST_AUDIT_LLM_MAX_ITER": "2",
+    }
+
+    # 1. Live SSH scan
+    scan_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--target",
+            f"ssh://audituser@127.0.0.1:{vuln_container.ssh_port}",
+            "--identity",
+            str(vuln_container.audituser_key),
+            "--accept-new-host-key",
+            "--db",
+            str(db_path),
+            "--format",
+            "json",
+            "--out",
+            str(scan_json),
+        ],
+        env=env_vars,
+    )
+    assert scan_res.exit_code == 2, scan_res.output
+    report = AuditReport.model_validate_json(scan_json.read_text(encoding="utf-8"))
+
+    # 2. Real unmocked CrewAI triage against live local Ollama + live audit-ssh MCP
+    triage_res = runner.invoke(
+        app,
+        [
+            "triage",
+            report.run_id,
+            "--db",
+            str(db_path),
+            "--model",
+            ollama_model,
+            "--base-url",
+            "http://127.0.0.1:11434",
+            "--ssh-target",
+            f"ssh://auditmcp@127.0.0.1:{vuln_container.ssh_port}",
+            "--identity",
+            str(vuln_container.auditmcp_key),
+            "--accept-new-host-key",
+            "--no-web",
+            "--no-human-input",
+            "--max-findings",
+            "2",
+            "--skills-dir",
+            str(skills_dir),
+            "--json",
+            "--out",
+            str(triage_json),
+        ],
+        env=env_vars,
+    )
+    assert triage_res.exit_code == 0, (
+        f"Live Ollama CrewAI triage failed (exit {triage_res.exit_code}):\n{triage_res.output}"
+    )
+    assert triage_json.is_file()
+
+    # 3. Export run (including persisted Ollama TriageReport) to interactive HTML
+    export_res = runner.invoke(
+        app,
+        [
+            "export",
+            report.run_id,
+            "--format",
+            "html",
+            "--db",
+            str(db_path),
+            "--out",
+            str(html_out),
+        ],
+        env=env_vars,
+    )
+    assert export_res.exit_code == 0, export_res.output
+    assert html_out.is_file()
+
+    # 4. Verify rendered HTML report in real headless Playwright Chromium
+    page_errors: list[str] = []
+    with pw.sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(html_out.as_uri(), wait_until="load")
+
+            assert page_errors == []
+            assert page.get_by_test_id("triage-section").is_visible()
+            summary_txt = (
+                page.get_by_test_id("triage-executive-summary").text_content() or ""
+            ).strip()
+            assert len(summary_txt) > 10
+            assert page.locator('tr[data-testid="finding-row"]').count() == len(report.findings)
+
+            # Interactive filter check on live data
+            page.locator('[data-sev-filter="CRITICAL"]').click()
+            visible_rows = page.locator('tr[data-testid="finding-row"]:not([hidden])').count()
+            assert visible_rows >= 1
+        finally:
+            browser.close()

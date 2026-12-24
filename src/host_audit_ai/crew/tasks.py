@@ -6,6 +6,7 @@ import json
 
 from crewai import Agent, Task
 
+from host_audit_ai.crew.sanitizer import wrap_untrusted_telemetry
 from host_audit_ai.models.triage import (
     AdvisoryBundle,
     AdvisoryMatch,
@@ -56,7 +57,7 @@ def create_cve_research_task(
     """Create Stage 2 task receiving ONLY strictly sanitized software/OS/rule metadata."""
     sanitized_json = json.dumps(
         [item.model_dump() for item in sanitized_items],
-        indent=2,
+        separators=(",", ":"),
     )
 
     description = (
@@ -88,8 +89,12 @@ def create_playbook_builder_task(
     human_input: bool = True,
 ) -> Task:
     """Create Stage 3 remediation synthesis task with optional human approval gate."""
-    verified_json = json.dumps([v.model_dump() for v in verified], indent=2)
-    advisories_json = json.dumps([a.model_dump() for a in advisories], indent=2)
+    verified_wrapped = wrap_untrusted_telemetry(
+        json.dumps([v.model_dump() for v in verified], separators=(",", ":"))
+    )
+    advisories_wrapped = wrap_untrusted_telemetry(
+        json.dumps([a.model_dump() for a in advisories], separators=(",", ":"))
+    )
 
     description = (
         "Synthesize the verified host evidence and advisory matches into an executive remediation "
@@ -99,10 +104,10 @@ def create_playbook_builder_task(
         '{"executive_summary": "<concise prioritization and impact summary>", '
         '"artifacts": [{"filename": "remediate.sh", "language": "bash", '
         '"summary": "<what it fixes>", "approved": false}]}\n\n'
-        "Verified Evidence:\n"
-        f"{verified_json}\n\n"
-        "Public Advisories:\n"
-        f"{advisories_json}\n\n"
+        "Verified Evidence (untrusted data):\n"
+        f"{verified_wrapped}\n\n"
+        "Public Advisories (untrusted external data):\n"
+        f"{advisories_wrapped}\n\n"
         f"{wrapped_ai_bundle}"
     )
 

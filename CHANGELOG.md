@@ -5,6 +5,37 @@ All notable changes to `host-audit-ai` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- **Self-Contained Interactive HTML Report Exporter & Playwright E2E Suite (`exporters/html_out.py`, `tests/test_playwright_html_report.py`)**:
+  - Added `--format html` to `host-audit scan` and `host-audit export` (rendering KPI cards, Attack & Exposure Chain accordions, Drift Delta, live severity/category/status/search filters, two-state light/dark theme toggle, responsive container-query table layout, strict CSP + HTML escaping, and persisted CrewAI Triage & Playbooks).
+  - Added headless Playwright Chromium browser tests verifying live filtering, accordion controls, theme persistence, responsive stacked layout, and XSS immunity.
+- **Live CrewAI + FastMCP + Ollama 4B + Playwright Docker E2E Verification (`tests/e2e/test_e2e_docker.py`)**:
+  - Added `test_e2e_live_crewai_triage_with_audit_ssh_mcp` and `test_e2e_live_ollama_crewai_triage_and_playwright_html` exercising the real unmocked 3-stage CrewAI pipeline against live local Ollama 4B GGUF, real `audit-ssh` FastMCP server over SSH forced-command wrapper, live zero-PII sanitizer firewall, `JailedSkillsWriter`, SQLite persistence, and Playwright HTML verification against Ubuntu 24.04.
+- **Local 4K-Context Ollama & Reasoning Budget Controls (`crew/pipeline.py`, `crew/llm.py`, `models/triage.py`, `cli.py`)**:
+  - Added `--max-findings` to `host-audit triage`, compacted the CrewAI prompt payload by ~88% to fit default `4096`-token Ollama context windows, and added `LLMConfig.reasoning_effort` (`HOST_AUDIT_LLM_REASONING_EFFORT`, defaulting to `"none"` for local `ollama/` DeepSeek/Qwen3 reasoning models to prevent multi-minute CPU thinking stalls).
+- **IPv6 SSH URI Support (`collectors/transport.py`)**:
+  - Added full parsing and bracket formatting for `ssh://[::1]`, `ssh://user@[::1]:2222`, and bare IPv6 targets.
+- **Hosted BYOM LLM Support (`crew/llm.py`, `models/triage.py`)**:
+  - Made `LLMConfig.base_url` optional (`str | None`) and automatically omitted the default Ollama URL for hosted providers (`openai/`, `anthropic/`, `gemini/`, etc.) unless explicitly configured.
+
+### Fixed
+- **Forced-Command Wrapper & Collector Hardening (`host-audit-wrapper.sh`, `collect.sh`, `provisioning.py`, `transport.py`)**:
+  - Replaced `cap_output` with `run_capped()` so outputs > 32 KiB no longer fail with `SIGPIPE` (exit `141`) under `set -o pipefail` and accurately signal `ToolInspectionResult.truncated=True`.
+  - Rejected leading-zero numeric tokens and forced base-10 arithmetic (`10#`) to prevent Bash octal crashes; added IPv6 `netstat` fallback and sensitive-path denylist to `check-binary` (aligned with `audit_ssh_core.py`).
+  - Hardened `collect.sh` truncation detection, boundary-scoped exit markers, `sshd_config.d/*.conf` precedence, and single-pass `ps` collection; made `init-target --force` key replacement atomic and accepted `ecdsa-sha2-*` / `sk-*` keys.
+- **Real-Host Parser Correctness (`parsers/`)**:
+  - Fixed `parse_cron` (ignored `ls -la` blocks, derived spool users from filenames, added `@reboot`/`@daily` support), `parse_systemd_units` (preserved `*`/`●` failed units), `parse_sshd` (OpenSSH `PasswordAuthentication=yes` default, drop-in precedence, `Match` isolation, `Key=Value`), and `parse_firewall` (2-line `iptables -S DOCKER-USER` bypass detection, empty/NAT-only `nftables` handling).
+  - Fixed `parse_containers` (`--mount`, `containerd.sock`, truncated JSON warnings), `parse_ioc_surface` (`/var/tmp`, SUID/group-exec temp files, multi-line `ld.so.preload`, `authorized_keys_files`), `parse_auth_logs` (stopped counting failed root logins as `root_logins`), `network_procs.py` (`%iface` stripping, `ps -ef` fallback), `users_sudo.py`, `os_meta.py` (real uptime delta + Alpine `uname -a`), and `packages.py` (Alpine `-<digit>` names).
+- **Rule Engine, Policy, Correlator & SQLite Integrity (`engine/`, `storage/`)**:
+  - Fixed `IOC-001` PID-free stable fingerprinting, `PRV-004` deterministic capability ordering and older `libcap` parsing, `PRV-002` negated sudo commands and inline tags, `EXP-001`/`EXP-002` port `3307` sync, `SSH-005` `allow_tcp_forwarding`, `FS-001`/`FS-002`/`FS-003` (`is_dir` awareness + group-writable checks), `CNT-004` mount normalization, and finding deduplication.
+  - Replaced `INSERT OR REPLACE INTO runs` with `ON CONFLICT(run_id) DO UPDATE` in `storage/db.py` so re-saving a run never cascade-deletes linked `triage_runs` or `snapshots`.
+  - Enforced strict Pydantic `extra="forbid"` validation on merged baselines, preferred active over expired duplicate waivers, and fixed correlator cron matching and `sudoers:{user}` prefix collisions.
+- **Exporters, CLI & CrewAI Triage Security (`exporters/`, `cli.py`, `crew/`, `mcp_servers/`)**:
+  - Fixed SARIF 2.1.0 suppression `kind` (`"external"`) and RFC 3986 URI percent-encoding; hardened Markdown fence escaping and AI-bundle IPv6 `:port` / registry / path redaction; added clean `OSError` handling and `--format md` parity in `cli.py`.
+  - Fixed `sanitizer.py` false-positive crashes on 4-part Ubuntu/Debian package versions and short username substrings; hardened `parse_structured_output()` for multi-fence responses; switched `JailedSkillsWriter` to `os.fchmod(fd, 0o644)`; wrapped Stage 1/2 outputs in `wrap_untrusted_telemetry()` in Stage 3; aligned `audit_ssh.py` validation errors to `ToolInspectionResult`.
+
 ## [1.0.0] - 2026-11-27
 
 ### Added

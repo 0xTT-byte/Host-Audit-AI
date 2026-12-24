@@ -122,6 +122,11 @@ def validate_binary_path(path: str) -> str:
     normalized = posixpath.normpath(clean)
     if normalized != clean or ".." in normalized:
         raise ValueError(f"Non-canonical binary path rejected: '{path}'")
+    for prefix in _DENIED_PREFIXES:
+        if normalized == prefix or normalized.startswith(prefix):
+            raise ValueError(f"Access denied to sensitive path: '{normalized}'")
+    if normalized.endswith((".key", ".pem")) or re.search(r"/id_[^/]+$", normalized):
+        raise ValueError(f"Access denied to private key path: '{normalized}'")
     return normalized
 
 

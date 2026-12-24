@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -92,6 +93,44 @@ def _extract_stage_model(result: Any, model_cls: type[T]) -> T:
     return parse_structured_output(text_to_parse, model_cls)
 
 
+def _compact_bundle_for_prompt(ai_bundle: Any) -> str:
+    """Serialize AIBundle compactly (omitting duplicate node dicts) to fit 4K GGUF contexts."""
+    payload = {
+        "run_id": ai_bundle.run_id,
+        "hostname": ai_bundle.hostname,
+        "degraded_mode": ai_bundle.degraded_mode,
+        "total_active_findings": ai_bundle.total_active_findings,
+        "exposure_chains": [
+            {
+                "chain_id": c.chain_id,
+                "severity": c.severity.value,
+                "title": c.title,
+                "path_summary": c.path_summary,
+                "related_finding_fingerprints": c.related_finding_fingerprints[:6],
+            }
+            for c in ai_bundle.exposure_chains[:6]
+        ],
+        "findings": [
+            {
+                "rule_id": f.rule_id,
+                "severity": f.severity.value,
+                "category": f.category,
+                "target": f.target,
+                "title": f.title,
+                "expected": f.expected,
+                "actual": f.actual,
+                "evidence_snippets": f.evidence_snippets,
+                "fingerprint": f.fingerprint,
+            }
+            for f in ai_bundle.findings
+        ],
+        "relevant_packages": [
+            {"name": p.name, "version": p.version} for p in ai_bundle.relevant_packages[:8]
+        ],
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
 def run_triage_pipeline(
     report: AuditReport,
     snapshot: HostSnapshot | None,
@@ -104,12 +143,18 @@ def run_triage_pipeline(
 
     runner = crew_runner or _default_stage_runner
 
+    is_local_ollama = options.llm_config.model.lower().startswith("ollama/")
+    effective_max_findings = (
+        min(options.max_findings, 10) if is_local_ollama else options.max_findings
+    )
     ai_bundle = build_ai_bundle(
         report,
         snapshot=snapshot,
-        max_findings=options.max_findings,
+        max_findings=effective_max_findings,
+        max_evidence_per_finding=1 if is_local_ollama else 2,
+        max_snippet_chars=160 if is_local_ollama else 240,
     )
-    wrapped_bundle = wrap_untrusted_telemetry(ai_bundle.model_dump_json(indent=2))
+    wrapped_bundle = wrap_untrusted_telemetry(_compact_bundle_for_prompt(ai_bundle))
     llm = build_llm(options.llm_config)
 
     # ------------------------------------------------------------------

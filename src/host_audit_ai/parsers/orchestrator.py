@@ -77,21 +77,19 @@ def parse_envelope(envelope: RawCollectorEnvelope) -> HostSnapshot:
                         message=f"Section '{sec_name}' output exceeded size limit (truncated)",
                     )
                 )
-            if sec.exit_code != 0 and sec.stderr:
+            if sec.exit_code != 0:
+                detail = f": {sec.stderr.strip()[:100]}" if sec.stderr.strip() else ""
                 warnings.append(
                     ParseWarning(
                         section_name=sec_name,
-                        message=(
-                            f"Section '{sec_name}' exited with code {sec.exit_code}: "
-                            f"{sec.stderr.strip()[:100]}"
-                        ),
+                        message=f"Section '{sec_name}' exited with code {sec.exit_code}{detail}",
                     )
                 )
 
     # 1. OS Metadata
     os_sec = envelope.sections.get("os_release")
     meta = (
-        parse_os_meta(os_sec.stdout, warnings)
+        parse_os_meta(os_sec.stdout, warnings, collected_at=envelope.collected_at)
         if os_sec
         else HostMetadata(hostname=envelope.hostname)
     )
@@ -137,7 +135,7 @@ def parse_envelope(envelope: RawCollectorEnvelope) -> HostSnapshot:
     for sec_key in ("shadow_meta", "critical_perms"):
         perm_sec = envelope.sections.get(sec_key)
         if perm_sec:
-            for item in parse_file_perms(perm_sec.stdout, warnings):
+            for item in parse_file_perms(perm_sec.stdout, warnings, section_name=sec_key):
                 if item.path not in file_perms_by_path:
                     file_perms_by_path[item.path] = item
     file_perms = list(file_perms_by_path.values())

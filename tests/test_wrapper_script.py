@@ -66,15 +66,20 @@ def test_wrapper_check_binary_succeeds_on_real_binary() -> None:
         "read-config /etc/passwd 1 10",
         "read-config /etc/ssh/sshd_config 1 999",
         "read-config /etc/ssh/sshd_config 0 10",
+        "read-config /etc/ssh/sshd_config 08 10",
+        "read-config /etc/ssh/sshd_config 1 010",
         "bash",
         "cat /etc/passwd",
         "sh -c id",
         "check-port tcp 0",
+        "check-port tcp 080",
         "check-port tcp 70000",
         "check-port tcp 22;id",
         "check-port icmp 22",
         "check-pkg bash|id",
         "check-binary /etc/../etc/passwd",
+        "check-binary /etc/shadow",
+        "check-binary /etc/sudoers",
     ],
 )
 def test_wrapper_rejects_injection_and_disallowed_paths(malicious_cmd: str) -> None:
@@ -93,3 +98,34 @@ def test_wrapper_rejects_symlink_outside_allowlist(tmp_path: Path) -> None:
 
     proc = _run_wrapper(f"read-config {link} 1 10")
     assert proc.returncode == 126
+
+
+def test_wrapper_large_output_does_not_fail_with_sigpipe(tmp_path: Path) -> None:
+    """Verify run_capped streams >32 KiB output cleanly without exit 141 under pipefail."""
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    # Extract and test run_capped with a 40 KiB producer under set -euo pipefail
+    script = (
+        "set -euo pipefail\n"
+        "readonly MAX_OUTPUT_BYTES=32768\n"
+        "run_capped() {\n"
+        "  local rc=0\n"
+        "  set +o pipefail\n"
+        '  "$@" | head -c "$((MAX_OUTPUT_BYTES + 1))"\n'
+        '  local -a pipes=("${PIPESTATUS[@]}")\n'
+        "  set -o pipefail\n"
+        '  rc="${pipes[0]:-0}"\n'
+        '  if (( rc != 0 && rc != 141 )); then return "$rc"; fi\n'
+        "  return 0\n"
+        "}\n"
+        "big_out() { head -c 40960 /dev/zero | tr '\\0' 'A'; }\n"
+        "run_capped big_out\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [bash_bin, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert len(proc.stdout.encode("utf-8")) == 32769

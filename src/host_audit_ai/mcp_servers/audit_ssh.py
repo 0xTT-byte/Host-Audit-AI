@@ -64,6 +64,18 @@ def create_audit_ssh_server(client: AuditSSHClient | None = None) -> Any:
     ssh_client = client if client is not None else _client_from_env()
     mcp = fastmcp_cls("audit-ssh")
 
+    def _validation_error(verb: str, err: ValueError) -> dict[str, Any]:
+        msg = str(err)
+        return {
+            "ok": False,
+            "verb": verb,
+            "stdout": "",
+            "stderr": msg,
+            "exit_code": 126,
+            "truncated": False,
+            "error": msg,
+        }
+
     def ping_target() -> dict[str, Any]:
         """Verify forced-command SSH connectivity to host-audit-wrapper."""
         return ssh_client.ping().model_dump()
@@ -73,7 +85,7 @@ def create_audit_ssh_server(client: AuditSSHClient | None = None) -> Any:
         try:
             return ssh_client.inspect_unit(unit_name).model_dump()
         except ValueError as e:
-            return {"ok": False, "verb": "inspect-unit", "error": str(e)}
+            return _validation_error("inspect-unit", e)
 
     def read_config_snippet(path: str, start_line: int = 1, max_lines: int = 80) -> dict[str, Any]:
         """Read a bounded slice from an allowlisted host configuration file."""
@@ -82,28 +94,28 @@ def create_audit_ssh_server(client: AuditSSHClient | None = None) -> Any:
                 path, start_line=start_line, max_lines=max_lines
             ).model_dump()
         except ValueError as e:
-            return {"ok": False, "verb": "read-config", "error": str(e)}
+            return _validation_error("read-config", e)
 
     def check_binary_perms(path: str) -> dict[str, Any]:
         """Check realpath, permissions, ownership, and capabilities for a binary."""
         try:
             return ssh_client.check_binary_perms(path).model_dump()
         except ValueError as e:
-            return {"ok": False, "verb": "check-binary", "error": str(e)}
+            return _validation_error("check-binary", e)
 
     def check_listening_process(port: int, proto: str = "tcp") -> dict[str, Any]:
         """Check listening socket process details for a port and protocol."""
         try:
             return ssh_client.check_listening_process(port, proto=proto).model_dump()
         except ValueError as e:
-            return {"ok": False, "verb": "check-port", "error": str(e)}
+            return _validation_error("check-port", e)
 
     def check_package_version(package_name: str) -> dict[str, Any]:
         """Query installed version of a package on the target host."""
         try:
             return ssh_client.check_package_version(package_name).model_dump()
         except ValueError as e:
-            return {"ok": False, "verb": "check-pkg", "error": str(e)}
+            return _validation_error("check-pkg", e)
 
     register_tool = mcp.tool()
     for fn in (

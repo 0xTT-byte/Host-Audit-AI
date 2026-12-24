@@ -43,26 +43,45 @@ fi
 
 verb="${args[0]}"
 
-cap_output() {
-    head -c "$MAX_OUTPUT_BYTES"
+run_capped() {
+    # Stream up to MAX_OUTPUT_BYTES + 1 bytes so AuditSSHClient can detect truncation
+    # while capping the final output to MAX_OUTPUT_BYTES, without failing on SIGPIPE (141).
+    local rc=0
+    set +o pipefail
+    "$@" | head -c "$((MAX_OUTPUT_BYTES + 1))"
+    local -a pipes=("${PIPESTATUS[@]}")
+    set -o pipefail
+    rc="${pipes[0]:-0}"
+    if (( rc != 0 && rc != 141 )); then
+        return "$rc"
+    fi
+    return 0
+}
+
+is_denied_sensitive_path() {
+    local canon="$1"
+    case "$canon" in
+        /etc/shadow|/etc/shadow-*|/etc/gshadow|/etc/gshadow-*|/etc/sudoers|/etc/sudoers.d/*)
+            return 0
+            ;;
+        /proc/*|/sys/*|/dev/*)
+            return 0
+            ;;
+        *.key|*.pem)
+            return 0
+            ;;
+    esac
+    if [[ "$canon" =~ /id_[^/]+$ ]]; then
+        return 0
+    fi
+    return 1
 }
 
 validate_read_config_allowlist() {
     local canon="$1"
 
     # Explicit high-sensitivity denylist first.
-    case "$canon" in
-        /etc/shadow|/etc/shadow-*|/etc/gshadow|/etc/gshadow-*|/etc/sudoers|/etc/sudoers.d/*)
-            return 1
-            ;;
-        /proc/*|/sys/*|/dev/*)
-            return 1
-            ;;
-        *.key|*.pem)
-            return 1
-            ;;
-    esac
-    if [[ "$canon" =~ /id_[^/]+$ ]]; then
+    if is_denied_sensitive_path "$canon"; then
         return 1
     fi
 
@@ -107,11 +126,12 @@ case "$verb" in
         if ! command -v systemctl >/dev/null 2>&1; then
             deny "systemctl not installed"
         fi
-        {
-            systemctl status --no-pager --full -- "$unit" 2>&1 || true
+        _inspect_unit_cmd() {
+            systemctl status --no-pager --full -- "$1" 2>&1 || true
             printf '\n--- UNIT FILE ---\n'
-            systemctl cat --no-pager -- "$unit" 2>&1 || true
-        } | cap_output
+            systemctl cat --no-pager -- "$1" 2>&1 || true
+        }
+        run_capped _inspect_unit_cmd "$unit"
         ;;
 
     read-config)
@@ -125,10 +145,10 @@ case "$verb" in
         if [[ ! "$req_path" =~ ^/[A-Za-z0-9._/+@-]{1,256}$ ]]; then
             deny "invalid config path syntax"
         fi
-        if [[ ! "$start_line" =~ ^[0-9]+$ || ! "$max_lines" =~ ^[0-9]+$ ]]; then
-            deny "start_line and max_lines must be positive integers"
+        if [[ ! "$start_line" =~ ^[1-9][0-9]*$ || ! "$max_lines" =~ ^[1-9][0-9]*$ ]]; then
+            deny "start_line and max_lines must be positive integers without leading zeros"
         fi
-        if (( start_line < 1 || max_lines < 1 || max_lines > 120 )); then
+        if (( 10#$start_line < 1 || 10#$max_lines < 1 || 10#$max_lines > 120 )); then
             deny "line slice out of bounds (start >= 1, 1 <= max_lines <= 120)"
         fi
 
@@ -139,8 +159,8 @@ case "$verb" in
             deny "config path outside read-only allowlist"
         fi
 
-        end_line=$(( start_line + max_lines - 1 ))
-        sed -n "${start_line},${end_line}p" -- "$canon" | cap_output
+        end_line=$(( 10#$start_line + 10#$max_lines - 1 ))
+        run_capped sed -n "${start_line},${end_line}p" -- "$canon"
         ;;
 
     check-binary)
@@ -154,14 +174,19 @@ case "$verb" in
         if ! canon="$(realpath -e -- "$bin_path" 2>/dev/null)"; then
             deny "binary path does not exist"
         fi
-        {
-            printf 'realpath: %s\n' "$canon"
-            stat -c 'stat: %a %u:%g %U:%G %F %n' -- "$canon"
+        if is_denied_sensitive_path "$canon"; then
+            deny "binary path is in sensitive denylist"
+        fi
+        _check_binary_cmd() {
+            printf 'realpath: %s\n' "$1"
+            stat -c 'stat: %a %u:%g %U:%G %F %n' -- "$1"
             if command -v getcap >/dev/null 2>&1; then
-                caps="$(getcap -- "$canon" 2>/dev/null || true)"
+                local caps
+                caps="$(getcap -- "$1" 2>/dev/null || true)"
                 printf 'caps: %s\n' "${caps:-none}"
             fi
-        } | cap_output
+        }
+        run_capped _check_binary_cmd "$canon"
         ;;
 
     check-port)
@@ -173,13 +198,19 @@ case "$verb" in
         if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
             deny "protocol must be tcp or udp"
         fi
-        if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-            deny "port must be an integer between 1 and 65535"
+        if [[ ! "$port" =~ ^[1-9][0-9]*$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+            deny "port must be an integer between 1 and 65535 without leading zeros"
         fi
         if command -v ss >/dev/null 2>&1; then
-            ss -H -nlp "--${proto}" "sport = :${port}" 2>&1 | cap_output
+            _check_port_ss() {
+                ss -H -nlp "--${1}" "sport = :${2}" 2>&1 || true
+            }
+            run_capped _check_port_ss "$proto" "$port"
         elif command -v netstat >/dev/null 2>&1; then
-            netstat -nlp 2>&1 | grep -E "^${proto}[[:space:]].*:${port}[[:space:]]" | cap_output || true
+            _check_port_netstat() {
+                netstat -nlp 2>&1 | grep -E "^${1}6?[[:space:]].*:${2}[[:space:]]" || true
+            }
+            run_capped _check_port_netstat "$proto" "$port"
         else
             deny "neither ss nor netstat is available"
         fi
@@ -194,13 +225,17 @@ case "$verb" in
             deny "invalid package name"
         fi
         if command -v dpkg-query >/dev/null 2>&1; then
-            { dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\n' -- "$pkg" 2>&1 || true; } | cap_output
+            _check_pkg_cmd() { dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\n' -- "$1" 2>&1 || true; }
+            run_capped _check_pkg_cmd "$pkg"
         elif command -v rpm >/dev/null 2>&1; then
-            { rpm -q -- "$pkg" 2>&1 || true; } | cap_output
+            _check_pkg_cmd() { rpm -q -- "$1" 2>&1 || true; }
+            run_capped _check_pkg_cmd "$pkg"
         elif command -v pacman >/dev/null 2>&1; then
-            { pacman -Q -- "$pkg" 2>&1 || true; } | cap_output
+            _check_pkg_cmd() { pacman -Q -- "$1" 2>&1 || true; }
+            run_capped _check_pkg_cmd "$pkg"
         elif command -v apk >/dev/null 2>&1; then
-            { apk info -e -v -- "$pkg" 2>&1 || true; } | cap_output
+            _check_pkg_cmd() { apk info -e -v -- "$1" 2>&1 || true; }
+            run_capped _check_pkg_cmd "$pkg"
         else
             deny "no supported package manager found"
         fi

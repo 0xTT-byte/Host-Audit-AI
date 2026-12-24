@@ -67,7 +67,7 @@ def test_sarif_210_exporter_compliance_and_suppressions() -> None:
         assert res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
         assert len(res["partialFingerprints"]["primaryLocationLineHash"]) == 64
         if res["ruleId"] == "SSH-001":
-            assert res["suppressions"][0]["kind"] == "inSource"
+            assert res["suppressions"][0]["kind"] == "external"
             assert res["suppressions"][0]["justification"] == "Bastion exception"
             suppressed_count += 1
         else:
@@ -154,3 +154,67 @@ def test_ai_bundle_budget_and_redaction() -> None:
     # Wildcard and root preserved
     assert "0.0.0.0" in bundle_json  # noqa: S104
     assert "root" in bundle_json
+
+
+def test_phase3_exporter_regression_edge_cases() -> None:
+    """Regression tests for SARIF URI encoding, Markdown fence escaping, and AI-bundle redaction."""
+    raw = (FIXTURES_DIR / "ubuntu_hardened.raw").read_bytes()
+    snap = parse_envelope(decode_envelope(raw))
+    report = evaluate(snap, load_default_baseline())
+
+    f_special = Finding(
+        rule_id="PRV-002",
+        title="Sudoers escape with `backticks`",
+        severity=Severity.HIGH,
+        category="privesc",
+        target="sudoers:%wheel:vim",
+        key_attribute="gtfobins_sudo",
+        expected="restricted",
+        actual="2001:db8::1:6379 docker.io/library/nginx /dev/shm/run",
+        evidence=[
+            Evidence(
+                source_section="sudoers",
+                snippet="```bash\nwhoami\n``` user dev on 2001:db8::1:6379",
+            )
+        ],
+        fingerprint="a" * 64,
+        drift_status=DriftStatus.NEW,
+    )
+    f_user = Finding(
+        rule_id="USR-002",
+        title="User dev",
+        severity=Severity.MEDIUM,
+        category="identity",
+        target="user:dev",
+        key_attribute="shell",
+        expected="nologin",
+        actual="/bin/bash",
+        evidence=[
+            Evidence(
+                source_section="users_passwd",
+                snippet="dev:x:1001:1001::/home/dev:/bin/bash",
+            )
+        ],
+        fingerprint="b" * 64,
+        drift_status=DriftStatus.NEW,
+    )
+    rep = report.model_copy(update={"findings": [f_special, f_user]})
+
+    # 1. SARIF: %wheel must be percent-encoded to %25wheel
+    sarif = json.loads(export_report(rep, "sarif"))
+    uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"][
+        "uri"
+    ]
+    assert uri == "host/sudoers/%25wheel/vim"
+
+    # 2. Markdown: evidence with triple backticks uses a 4-backtick outer fence
+    md = export_report(rep, "markdown")
+    assert "````text" in md
+    assert "\n````\n" in md
+
+    # 3. AI-bundle: IPv6 :6379 port preserved, docker.io preserved, /dev/shm not rewritten
+    bundle_json = export_report(rep, "ai-bundle", snapshot=None, redact=True)
+    assert "2001:db8::1" not in bundle_json
+    assert ":6379" in bundle_json
+    assert "docker.io/library/nginx" in bundle_json
+    assert "/dev/shm/run" in bundle_json  # noqa: S108

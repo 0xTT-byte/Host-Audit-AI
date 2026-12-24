@@ -18,7 +18,17 @@ from host_audit_ai.models.triage import LLMConfig
 T = TypeVar("T", bound=BaseModel)
 
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
-_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_+-]+)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_HOSTED_PROVIDER_PREFIXES = (
+    "openai/",
+    "anthropic/",
+    "gemini/",
+    "vertex_ai/",
+    "bedrock/",
+    "cohere/",
+    "mistral/",
+    "groq/",
+)
 
 
 def _parse_bool_env(raw: str, var_name: str) -> bool:
@@ -42,8 +52,7 @@ def resolve_llm_config_path(explicit_path: Path | None = None) -> Path | None:
     xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg_home:
         xdg_candidate = Path(xdg_home).expanduser() / "host-audit-ai" / "llm.yaml"
-        if xdg_candidate.is_file():
-            return xdg_candidate
+        return xdg_candidate if xdg_candidate.is_file() else None
 
     home_candidate = Path.home() / ".config" / "host-audit-ai" / "llm.yaml"
     if home_candidate.is_file():
@@ -58,6 +67,7 @@ def load_llm_config(
 ) -> LLMConfig:
     """Load LLMConfig merging defaults < YAML < HOST_AUDIT_LLM_* env < cli_overrides."""
     merged: dict[str, Any] = LLMConfig().model_dump()
+    explicit_base_url = False
 
     resolved_path = resolve_llm_config_path(config_path)
     if resolved_path is not None:
@@ -74,6 +84,8 @@ def load_llm_config(
         # Validate YAML fields strictly against LLMConfig contract before merging
         yaml_validated = LLMConfig.model_validate({**merged, **yaml_data})
         merged.update({k: v for k, v in yaml_validated.model_dump().items() if k in yaml_data})
+        if "base_url" in yaml_data:
+            explicit_base_url = True
 
     env_model = os.environ.get("HOST_AUDIT_LLM_MODEL")
     if env_model is not None and env_model.strip():
@@ -82,6 +94,7 @@ def load_llm_config(
     env_base_url = os.environ.get("HOST_AUDIT_LLM_BASE_URL")
     if env_base_url is not None and env_base_url.strip():
         merged["base_url"] = env_base_url.strip()
+        explicit_base_url = True
 
     env_api_key = os.environ.get("HOST_AUDIT_LLM_API_KEY")
     if env_api_key is not None and env_api_key.strip():
@@ -105,10 +118,21 @@ def load_llm_config(
             env_delegation, "HOST_AUDIT_LLM_ALLOW_DELEGATION"
         )
 
+    env_reasoning = os.environ.get("HOST_AUDIT_LLM_REASONING_EFFORT")
+    if env_reasoning is not None and env_reasoning.strip():
+        merged["reasoning_effort"] = env_reasoning.strip().lower()
+
     if cli_overrides:
         for key, value in cli_overrides.items():
             if value is not None:
+                if key == "base_url":
+                    explicit_base_url = True
                 merged[key] = value
+
+    # Do not route hosted cloud providers to default local Ollama when base_url was not set
+    model_str = str(merged.get("model", "")).strip().lower()
+    if not explicit_base_url and model_str.startswith(_HOSTED_PROVIDER_PREFIXES):
+        merged["base_url"] = None
 
     return LLMConfig.model_validate(merged)
 
@@ -123,6 +147,7 @@ def redacted_config_summary(cfg: LLMConfig) -> dict[str, Any]:
         "stream": cfg.stream,
         "max_iter": cfg.max_iter,
         "allow_delegation": cfg.allow_delegation,
+        "reasoning_effort": cfg.reasoning_effort,
     }
 
 
@@ -139,21 +164,30 @@ def build_llm(cfg: LLMConfig) -> Any:
 
     kwargs: dict[str, Any] = {
         "model": cfg.model,
-        "base_url": cfg.base_url,
         "temperature": cfg.temperature,
         "stream": cfg.stream,
     }
+    if cfg.base_url is not None:
+        kwargs["base_url"] = cfg.base_url
     if cfg.api_key is not None:
         kwargs["api_key"] = cfg.api_key
+
+    effective_reasoning = cfg.reasoning_effort
+    model_low = cfg.model.lower()
+    if (
+        effective_reasoning is None
+        and model_low.startswith("ollama/")
+        and any(tok in model_low for tok in ("deepseek", "qwen3", "qwq", "-r1"))
+    ):
+        effective_reasoning = "none"
+    if effective_reasoning is not None:
+        kwargs["reasoning_effort"] = effective_reasoning
 
     return llm_cls(**kwargs)
 
 
-def strip_thinking_and_fences(raw_text: str) -> str:
-    """Remove <think>...</think> reasoning blocks and Markdown code fences."""
+def _strip_thinking_only(raw_text: str) -> str:
     cleaned = _THINK_BLOCK_RE.sub("", raw_text)
-
-    # Handle unclosed <think> if JSON follows later
     lower = cleaned.lower()
     if "<think" in lower:
         think_idx = lower.find("<think")
@@ -164,8 +198,12 @@ def strip_thinking_and_fences(raw_text: str) -> str:
     elif "</think>" in lower:
         close_idx = lower.rfind("</think>")
         cleaned = cleaned[close_idx + len("</think>") :]
+    return cleaned.strip()
 
-    cleaned = cleaned.strip()
+
+def strip_thinking_and_fences(raw_text: str) -> str:
+    """Remove <think>...</think> reasoning blocks and Markdown code fences."""
+    cleaned = _strip_thinking_only(raw_text)
 
     fence_matches = _FENCE_RE.findall(cleaned)
     if fence_matches:
@@ -228,15 +266,25 @@ def _extract_balanced_json_candidates(text: str) -> list[str]:
 
 def parse_structured_output(raw_text: str, model_cls: type[T]) -> T:
     """Strip reasoning tags/fences, extract valid JSON, and validate into model_cls."""
-    cleaned = strip_thinking_and_fences(raw_text)
-    if not cleaned:
+    no_think = _strip_thinking_only(raw_text)
+    if not no_think:
         raise ValueError(f"Empty model output could not be parsed as {model_cls.__name__}")
 
+    # 1. Try primary stripped block (fast path)
+    cleaned = strip_thinking_and_fences(raw_text)
     if cleaned.startswith(("{", "[")):
         with suppress(ValidationError, ValueError):
             return model_cls.model_validate_json(cleaned)
 
-    for candidate in _extract_balanced_json_candidates(cleaned):
+    # 2. Try every fenced block (handles responses with earlier non-JSON fences or multiple blocks)
+    for block in _FENCE_RE.findall(no_think):
+        stripped_block = str(block).strip()
+        if stripped_block.startswith(("{", "[")):
+            with suppress(ValidationError, ValueError):
+                return model_cls.model_validate_json(stripped_block)
+
+    # 3. Fall back to balanced JSON extraction across the entire think-stripped response
+    for candidate in _extract_balanced_json_candidates(no_think):
         with suppress(ValidationError, json.JSONDecodeError, ValueError):
             json.loads(candidate)
             return model_cls.model_validate_json(candidate)

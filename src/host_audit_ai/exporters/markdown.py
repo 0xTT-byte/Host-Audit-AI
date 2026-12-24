@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from host_audit_ai.models.finding import DriftStatus, Finding, Severity
 from host_audit_ai.models.report import AuditReport, RunDiff
 
@@ -15,7 +17,16 @@ _SEVERITY_ORDER = [
 
 
 def _escape_cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ").strip()
+    return text.replace("|", "\\|").replace("`", "\\`").replace("\n", " ").strip()
+
+
+def _safe_fence(lines: list[str]) -> str:
+    max_ticks = 2
+    for line in lines:
+        for run in re.findall(r"`+", line):
+            if len(run) > max_ticks:
+                max_ticks = len(run)
+    return "`" * (max_ticks + 1)
 
 
 def _render_finding_block(finding: Finding) -> list[str]:
@@ -39,13 +50,14 @@ def _render_finding_block(finding: Finding) -> list[str]:
     lines.append(f"- **Fingerprint:** `{finding.fingerprint}`")
 
     if finding.evidence:
-        lines.extend(["", "**Evidence:**", "", "```text"])
+        ev_lines: list[str] = []
         for ev in finding.evidence:
             prefix = f"[{ev.source_section}] "
             if ev.path:
                 prefix += f"({ev.path}) "
-            lines.append(f"{prefix}{ev.snippet}")
-        lines.append("```")
+            ev_lines.append(f"{prefix}{ev.snippet}")
+        fence = _safe_fence(ev_lines)
+        lines.extend(["", "**Evidence:**", "", f"{fence}text", *ev_lines, fence])
     lines.append("")
     return lines
 
@@ -66,10 +78,15 @@ def _render_diff_section(diff: RunDiff) -> list[str]:
         "",
     ]
 
+    waived_fps = {f.fingerprint for f in diff.waived}
     delta_rows: list[tuple[str, Finding]] = [
         *[(DriftStatus.NEW.value, f) for f in diff.new],
         *[(DriftStatus.REGRESSED.value, f) for f in diff.regressed],
-        *[(DriftStatus.RESOLVED.value, f) for f in diff.resolved],
+        *[
+            (DriftStatus.RESOLVED.value, f)
+            for f in diff.resolved
+            if f.fingerprint not in waived_fps
+        ],
         *[(DriftStatus.PERSISTENT.value, f) for f in diff.persistent],
         *[(DriftStatus.WAIVED.value, f) for f in diff.waived],
     ]

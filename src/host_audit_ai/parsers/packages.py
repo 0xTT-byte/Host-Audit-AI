@@ -41,11 +41,13 @@ def parse_packages(raw_text: str, warnings: list[ParseWarning]) -> list[PackageI
             )
             continue
 
-        # 3. apk format e.g. musl-1.2.5-r0 ...
+        # 3. apk format e.g. musl-1.2.5-r0 or linux-6.6-6.6.10-r0 ...
         if len(parts) >= 2 and re.match(r"^[A-Za-z0-9_\-\.]+-[0-9]", parts[0]):
             pkg_str = parts[0]
-            # split on last two dashes e.g. name-1.2.3-r0
-            match = re.match(r"^(.*?)-([0-9].*)$", pkg_str)
+            # Split on the trailing -<version>-r<release> (or last -<version>)
+            match = re.match(r"^(.+)-([0-9][^-]*-r[0-9]+)$", pkg_str) or re.match(
+                r"^(.+)-([0-9][^-]*)$", pkg_str
+            )
             if match:
                 packages.append(
                     PackageInfo(

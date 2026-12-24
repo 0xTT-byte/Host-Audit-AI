@@ -69,6 +69,20 @@ def test_ssh_target_parsing_and_security() -> None:
     assert t2.username is None
     assert t2.port is None
 
+    # IPv6 targets
+    t3 = SSHTarget.from_uri("ssh://[::1]")
+    assert t3.hostname == "::1"
+    assert t3.port is None
+
+    t4 = SSHTarget.from_uri("ssh://root@[2001:db8::1]:2222")
+    assert t4.hostname == "2001:db8::1"
+    assert t4.username == "root"
+    assert t4.port == 2222
+
+    t5 = SSHTarget.from_uri("ssh://2001:db8::1")
+    assert t5.hostname == "2001:db8::1"
+    assert t5.port is None
+
     # Invalid schemes
     with pytest.raises(ValueError, match="Invalid SSH URI scheme"):
         SSHTarget.from_uri("http://target.com")
@@ -145,6 +159,16 @@ def test_ssh_transport_failure() -> None:
 
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=255, stdout=b"", stderr=b"Connection refused")
+        with pytest.raises(CollectorTransportError, match="SSH collection failed"):
+            transport.collect()
+
+    # Non-zero exit with partial stdout must also fail instead of returning a partial envelope
+    with patch("subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(
+            returncode=255,
+            stdout=b"HOST_AUDIT_FORMAT=1.0.0\n",
+            stderr=b"Connection reset by peer",
+        )
         with pytest.raises(CollectorTransportError, match="SSH collection failed"):
             transport.collect()
 

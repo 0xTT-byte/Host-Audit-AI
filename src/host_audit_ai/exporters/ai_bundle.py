@@ -17,6 +17,20 @@ from host_audit_ai.models.snapshot import HostSnapshot
 
 _PRESERVED_IPS = {"0.0.0.0", "::", "127.0.0.1", "::1"}  # noqa: S104
 _PRESERVED_USERS = {"root", "nobody"}
+_PRESERVED_REGISTRIES = frozenset(
+    {
+        "docker.io",
+        "index.docker.io",
+        "registry-1.docker.io",
+        "quay.io",
+        "gcr.io",
+        "ghcr.io",
+        "registry.k8s.io",
+        "k8s.gcr.io",
+        "mcr.microsoft.com",
+        "public.ecr.aws",
+    }
+)
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_RE = re.compile(
@@ -92,11 +106,23 @@ class _BundleRedactor:
 
         out = _IPV4_RE.sub(_sub_ipv4, out)
 
-        # 2. Replace IPv6 addresses (preserving :: and ::1)
+        # 2. Replace IPv6 addresses (preserving ::, ::1, and trailing :port on ip:port endpoints)
         def _sub_ipv6(m: re.Match[str]) -> str:
             cand = m.group(0)
             if cand in _PRESERVED_IPS:
                 return cand
+            # Check if trailing :<port> was swallowed (e.g. 2001:db8::1:6379)
+            if "::" in cand:
+                head, _, tail = cand.rpartition(":")
+                if tail.isdigit() and 1 <= int(tail) <= 65535 and head:
+                    try:
+                        ipaddress.IPv6Address(head)
+                    except ValueError:
+                        pass
+                    else:
+                        if head in _PRESERVED_IPS:
+                            return f"{head}:{tail}"
+                        return f"{self._placeholder('IP', head)}:{tail}"
             try:
                 ipaddress.IPv6Address(cand)
             except ValueError:
@@ -115,9 +141,12 @@ class _BundleRedactor:
 
         out = _HOME_PATH_RE.sub(_sub_home, out)
 
-        # 4. Replace FQDNs
+        # 4. Replace FQDNs (preserving public container registries)
         def _sub_fqdn(m: re.Match[str]) -> str:
-            return self._placeholder("HOST", m.group(0))
+            domain = m.group(0)
+            if domain.lower() in _PRESERVED_REGISTRIES:
+                return domain
+            return self._placeholder("HOST", domain)
 
         out = _FQDN_RE.sub(_sub_fqdn, out)
 
@@ -128,8 +157,11 @@ class _BundleRedactor:
             reverse=True,
         )
         for val, ph in known_items:
-            # Word-like boundaries that also handle target prefixes like user:victim or victim:x
-            pattern = re.compile(rf"(?<![A-Za-z0-9_\[]){re.escape(val)}(?![A-Za-z0-9_\]])")
+            if ph.startswith("[USER_"):
+                # Avoid rewriting system path segments like /dev/shm when a user is named "dev"
+                pattern = re.compile(rf"(?<![A-Za-z0-9_\[/]){re.escape(val)}(?![A-Za-z0-9_\]/])")
+            else:
+                pattern = re.compile(rf"(?<![A-Za-z0-9_\[]){re.escape(val)}(?![A-Za-z0-9_\]])")
             out = pattern.sub(ph, out)
 
         return out
@@ -175,6 +207,11 @@ def _collect_redaction_seeds(
             users.extend(_HOME_PATH_RE.findall(ev.snippet))
             if ev.path:
                 users.extend(_HOME_PATH_RE.findall(ev.path))
+
+    for chain in report.exposure_chains:
+        for node in chain.nodes:
+            if node.node_type == "user" and node.label and node.label not in _PRESERVED_USERS:
+                users.append(node.label)
 
     return hosts, users
 
@@ -232,6 +269,7 @@ def build_ai_bundle(
     snapshot: HostSnapshot | None = None,
     *,
     max_findings: int = 30,
+    max_chains: int = 20,
     max_evidence_per_finding: int = 2,
     max_snippet_chars: int = 240,
     redact: bool = False,
@@ -253,8 +291,19 @@ def build_ai_bundle(
     def _clean(text: str) -> str:
         return redactor.redact_text(text) if redactor is not None else text
 
+    included_fps = {f.fingerprint for f in limited_findings}
+    candidate_chains = sorted(
+        report.exposure_chains,
+        key=lambda c: (
+            0 if any(fp in included_fps for fp in c.related_finding_fingerprints) else 1,
+            -c.severity.weight,
+            c.chain_id,
+        ),
+    )
+    effective_max_chains = min(max(0, max_chains), max(2, max_findings)) if max_findings > 0 else 0
+
     bundle_chains: list[AIBundleChain] = []
-    for chain in report.exposure_chains:
+    for chain in candidate_chains[:effective_max_chains]:
         nodes = (
             [_redact_node(n, redactor) for n in chain.nodes]
             if redactor is not None

@@ -8,7 +8,32 @@ from host_audit_ai.engine.registry import RuleMeta, RuleRegistry
 from host_audit_ai.models.finding import Evidence, Finding, Severity, compute_fingerprint
 from host_audit_ai.models.snapshot import HostSnapshot
 
-DANGEROUS_MOUNTS = {"/", "/etc", "/root", "/proc", "/sys", "/var/run/docker.sock"}
+DANGEROUS_MOUNTS = {
+    "/",
+    "/etc",
+    "/root",
+    "/proc",
+    "/sys",
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/var/run/containerd/containerd.sock",
+    "/run/containerd/containerd.sock",
+}
+_DANGEROUS_MOUNT_PREFIXES = ("/etc/", "/root/", "/proc/", "/sys/")
+
+
+def _normalize_mount_path(mount: str) -> str:
+    stripped = mount.strip()
+    if stripped == "/":
+        return "/"
+    return stripped.rstrip("/")
+
+
+def _is_dangerous_mount(norm_mount: str) -> bool:
+    return norm_mount in DANGEROUS_MOUNTS or any(
+        norm_mount.startswith(prefix) for prefix in _DANGEROUS_MOUNT_PREFIXES
+    )
 
 
 @RuleRegistry.register(
@@ -162,28 +187,29 @@ def check_container_sensitive_mounts(
     snapshot: HostSnapshot, params: dict[str, Any]
 ) -> list[Finding]:
     findings: list[Finding] = []
-    allowed_mounts = set(params.get("allowed_mounts", []))
+    allowed_mounts = {_normalize_mount_path(str(m)) for m in params.get("allowed_mounts", [])}
 
     for c in snapshot.containers.running_containers:
         for mount in c.mounts:
-            if mount in DANGEROUS_MOUNTS and mount not in allowed_mounts:
+            norm_mount = _normalize_mount_path(mount)
+            if _is_dangerous_mount(norm_mount) and norm_mount not in allowed_mounts:
                 fp = compute_fingerprint(
-                    "CNT-004", f"container:{c.name}:{mount}", "sensitive_mount"
+                    "CNT-004", f"container:{c.name}:{norm_mount}", "sensitive_mount"
                 )
                 findings.append(
                     Finding(
                         rule_id="CNT-004",
-                        title=f"Container '{c.name}' mounts sensitive host path '{mount}'",
+                        title=f"Container '{c.name}' mounts sensitive host path '{norm_mount}'",
                         severity=Severity.CRITICAL,
                         category="containers",
-                        target=f"container:{c.name}:{mount}",
+                        target=f"container:{c.name}:{norm_mount}",
                         key_attribute="sensitive_mount",
                         expected="Isolated container filesystem without sensitive host binds",
-                        actual=f"Mounts host directory {mount}",
+                        actual=f"Mounts host directory {norm_mount}",
                         evidence=[
                             Evidence(
                                 source_section="containers",
-                                snippet=f"container: {c.name} bind mount: {mount}",
+                                snippet=f"container: {c.name} bind mount: {norm_mount}",
                             )
                         ],
                         cis_ref="5.12",

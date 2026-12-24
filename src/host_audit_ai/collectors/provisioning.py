@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,43 +83,44 @@ def generate_audit_keypair(
     if os.name == "posix" and (not parent_existed or resolved_key.parent.name == ".ssh"):
         os.chmod(resolved_key.parent, 0o700)
 
-    if force:
-        if resolved_key.exists():
-            resolved_key.unlink()
-        if pub_path.exists():
-            pub_path.unlink()
-
     keygen_bin = shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
-    try:
-        proc = subprocess.run(  # noqa: S603
-            [
-                keygen_bin,
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                comment,
-                "-f",
-                str(resolved_key),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except Exception as e:
-        raise ProvisioningError(f"Failed to execute ssh-keygen: {e}") from e
+    with tempfile.TemporaryDirectory(dir=resolved_key.parent, prefix=".host-audit-key-") as tmpdir:
+        tmp_key = Path(tmpdir) / resolved_key.name
+        tmp_pub = Path(tmpdir) / pub_path.name
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [
+                    keygen_bin,
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    comment,
+                    "-f",
+                    str(tmp_key),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except Exception as e:
+            raise ProvisioningError(f"Failed to execute ssh-keygen: {e}") from e
 
-    if proc.returncode != 0:
-        err_text = proc.stderr.strip() or proc.stdout.strip()
-        raise ProvisioningError(f"ssh-keygen failed (exit {proc.returncode}): {err_text}")
+        if proc.returncode != 0:
+            err_text = proc.stderr.strip() or proc.stdout.strip()
+            raise ProvisioningError(f"ssh-keygen failed (exit {proc.returncode}): {err_text}")
 
-    if os.name == "posix":
-        os.chmod(resolved_key, 0o600)
-        if pub_path.exists():
-            os.chmod(pub_path, 0o644)
+        if os.name == "posix":
+            os.chmod(tmp_key, 0o600)
+            if tmp_pub.exists():
+                os.chmod(tmp_pub, 0o644)
+
+        os.replace(tmp_key, resolved_key)
+        if tmp_pub.exists():
+            os.replace(tmp_pub, pub_path)
 
     public_key = pub_path.read_text(encoding="utf-8").strip()
 
@@ -153,7 +155,8 @@ def build_authorized_keys_entry(
     """Construct a forced-command, restricted authorized_keys line."""
     clean_wrapper = validate_wrapper_path(wrapper_path)
     clean_pubkey = " ".join(public_key.strip().splitlines()).strip()
-    if not clean_pubkey or not clean_pubkey.startswith("ssh-"):
+    valid_prefixes = ("ssh-", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-sha2-")
+    if not clean_pubkey or not clean_pubkey.startswith(valid_prefixes):
         raise ValueError("Invalid SSH public key string.")
 
     options = [f'command="{clean_wrapper}"', "restrict"]

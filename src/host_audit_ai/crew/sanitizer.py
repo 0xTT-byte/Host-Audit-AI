@@ -24,15 +24,29 @@ _CWE_ID_RE = re.compile(r"^CWE-[0-9]{1,5}$")
 _OPEN_TAG_RE = re.compile(r"<untrusted_host_telemetry\b[^>]*>", re.IGNORECASE)
 _CLOSE_TAG_RE = re.compile(r"</untrusted_host_telemetry\s*>", re.IGNORECASE)
 
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(
     r"(?<![a-zA-Z0-9:])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?![a-zA-Z0-9:])"
 )
 _HOME_PATH_RE = re.compile(r"/home/([a-zA-Z0-9_.-]+)")
 _FQDN_RE = re.compile(
     r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
-    r"(?:local|internal|lan|corp|home|arpa|tld)\b",
+    r"(?:local|internal|lan|corp|home|arpa|tld|com|net|org|io|dev)\b",
     re.IGNORECASE,
+)
+_PUBLIC_REGISTRIES = frozenset(
+    {
+        "docker.io",
+        "index.docker.io",
+        "registry-1.docker.io",
+        "quay.io",
+        "gcr.io",
+        "ghcr.io",
+        "registry.k8s.io",
+        "k8s.gcr.io",
+        "mcr.microsoft.com",
+        "public.ecr.aws",
+    }
 )
 
 _INJECTION_PATTERNS = (
@@ -173,7 +187,12 @@ _DISTRO_ALIASES: dict[str, str] = {
 }
 
 _DISTRO_NAMES = {k.lower() for k in _DISTRO_ALIASES} | {v.lower() for v in _DISTRO_ALIASES.values()}
-_EXCLUDED_TOKENS = _GENERIC_HOST_WORDS | _SYSTEM_USERNAMES | _DISTRO_NAMES
+_CANONICAL_SERVICE_WORDS = {k.lower() for k in _CANONICAL_SERVICE_ALIASES} | {
+    v.lower() for v in _CANONICAL_SERVICE_ALIASES.values()
+}
+_EXCLUDED_TOKENS = (
+    _GENERIC_HOST_WORDS | _SYSTEM_USERNAMES | _DISTRO_NAMES | _CANONICAL_SERVICE_WORDS
+)
 
 
 class SanitizationLeakError(Exception):
@@ -256,7 +275,10 @@ def _resolve_canonical_service(finding: Finding, snapshot: HostSnapshot | None) 
     if snapshot is not None:
         for sock in snapshot.listening_sockets:
             pname = (sock.process_name or "").lower().strip()
-            if str(sock.local_port) in finding.target and pname in _CANONICAL_SERVICE_ALIASES:
+            if (
+                re.search(rf":{sock.local_port}(?!\d)", finding.target)
+                and pname in _CANONICAL_SERVICE_ALIASES
+            ):
                 return _CANONICAL_SERVICE_ALIASES[pname]
 
     if rule_prefix == "EXP":
@@ -282,7 +304,9 @@ def _match_package_version(
 
     for pkg in snapshot.packages:
         pkg_low = pkg.name.lower().strip()
-        if any(term in pkg_low for term in search_terms):
+        if any(
+            pkg_low == term or pkg_low.startswith((f"{term}-", f"{term}.")) for term in search_terms
+        ):
             ver = pkg.version.strip()
             if not _PACKAGE_VER_RE.fullmatch(ver):
                 continue
@@ -342,7 +366,8 @@ def collect_forbidden_tokens(
                 tokens.add(uname)
                 tokens.add(f"/home/{uname}")
         for fqdn in _FQDN_RE.findall(text):
-            _add_host(fqdn)
+            if fqdn.lower() not in _PUBLIC_REGISTRIES:
+                _add_host(fqdn)
 
     if snapshot is not None:
         _add_host(snapshot.metadata.hostname)
@@ -377,6 +402,12 @@ def collect_forbidden_tokens(
             low_u = uname.lower()
             if uname and low_u not in _SYSTEM_USERNAMES and low_u not in _DISTRO_NAMES:
                 tokens.add(uname)
+        elif finding.target.startswith("sudoers:"):
+            rest = finding.target.removeprefix("sudoers:")
+            uname = rest.split(":", 1)[0].lstrip("%").strip()
+            low_u = uname.lower()
+            if uname and low_u not in _SYSTEM_USERNAMES and low_u not in _DISTRO_NAMES:
+                tokens.add(uname)
         for ev in finding.evidence:
             _scan_text_for_sensitive(ev.snippet)
             if ev.path:
@@ -389,13 +420,32 @@ def _text_contains_forbidden(text: str, forbidden_tokens: set[str]) -> str | Non
     lower_text = text.lower()
     for tok in sorted(forbidden_tokens, key=len, reverse=True):
         tok_low = tok.lower()
-        if len(tok_low) >= 4:
+        if len(tok_low) >= 6:
             if tok_low in lower_text:
                 return tok
         else:
             if re.search(rf"(?<![a-z0-9_]){re.escape(tok_low)}(?![a-z0-9_])", lower_text):
                 return tok
     return None
+
+
+def _has_leaked_ipv4(field_val: str, *, is_package_version: bool) -> bool:
+    for m in _IPV4_RE.finditer(field_val):
+        cand = m.group(0)
+        try:
+            ipaddress.IPv4Address(cand)
+        except ValueError:
+            continue
+        if is_package_version and cand != field_val:
+            # Allow 4-part distro package versions with epoch/release suffixes (e.g. 1:8.0.39.1-1)
+            prefix = field_val[: m.start()]
+            suffix = field_val[m.end() :]
+            if (not prefix or prefix.endswith(":")) and (
+                suffix.startswith(("-", "~", "+", ".")) or any(ch.isalpha() for ch in suffix)
+            ):
+                continue
+        return True
+    return False
 
 
 def assert_no_host_leakage(
@@ -424,19 +474,19 @@ def assert_no_host_leakage(
             raise SanitizationLeakError(f"Sanitized cwe_id failed allowlist: '{item.cwe_id}'")
 
         fields = [
-            item.service_name,
-            item.package_version,
-            item.os_distro,
-            item.kernel_version,
-            item.rule_id,
-            item.cwe_id or "",
+            ("service_name", item.service_name),
+            ("package_version", item.package_version),
+            ("os_distro", item.os_distro),
+            ("kernel_version", item.kernel_version),
+            ("rule_id", item.rule_id),
+            ("cwe_id", item.cwe_id or ""),
         ]
-        for field_val in fields:
+        for field_name, field_val in fields:
             if "/" in field_val or "\\" in field_val:
                 raise SanitizationLeakError(
                     f"Path separator leaked into sanitized query field: '{field_val}'"
                 )
-            if _IPV4_RE.search(field_val):
+            if _has_leaked_ipv4(field_val, is_package_version=(field_name == "package_version")):
                 raise SanitizationLeakError(
                     f"IPv4 literal leaked into sanitized query field: '{field_val}'"
                 )

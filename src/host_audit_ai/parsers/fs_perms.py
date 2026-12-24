@@ -101,28 +101,46 @@ GTFOBINS = {
 }
 
 
-def parse_file_perms(raw_text: str, warnings: list[ParseWarning]) -> list[FilePermCheck]:
+def parse_file_perms(
+    raw_text: str,
+    warnings: list[ParseWarning],
+    *,
+    section_name: str = "critical_perms",
+) -> list[FilePermCheck]:
     """Parse stat output lines into FilePermCheck entries."""
     checks: list[FilePermCheck] = []
+    in_ww_dirs = False
 
     for line_num, line in enumerate(raw_text.splitlines(), start=1):
         line = line.strip()
-        if not line or line.startswith("===") or line.startswith("#"):
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("==="):
+            in_ww_dirs = "WORLD WRITABLE DIRECTORIES" in line
             continue
         # Ignore ls -ld fallback lines (begin with file type & rwx permissions)
         if re.match(r"^[-dlcbps][-rwxsStT]{9}", line):
             continue
 
         # Format: '%a %u:%g %U:%G %F %n' or '%a %u:%g %n'
-        pattern = r"^([0-7]+)\s+([^\s]+)\s+(?:([^/\s]+:[^/\s]+)\s+)?(?:[^/]*\s)?(/.*)$"
+        pattern = r"^([0-7]+)\s+([^\s]+)\s+(?:([^/\s]+:[^/\s]+)\s+)?([^/]*)?(/.*)$"
         match = re.match(pattern, line)
         if match:
             mode = match.group(1)
             uid_gid = match.group(2)
             user_group = match.group(3) or uid_gid
+            file_type_str = (match.group(4) or "").strip().lower()
             owner = user_group.split(":", 1)[0]
             group = user_group.split(":", 1)[1] if ":" in user_group else ""
-            path = match.group(4).strip()
+            path = match.group(5).strip()
+
+            is_dir: bool | None
+            if file_type_str:
+                is_dir = file_type_str == "directory"
+            elif in_ww_dirs:
+                is_dir = True
+            else:
+                is_dir = None
 
             # Check world writable (mode ends with 2, 3, 6, 7 in octal)
             last_digit = int(mode[-1])
@@ -135,12 +153,13 @@ def parse_file_perms(raw_text: str, warnings: list[ParseWarning]) -> list[FilePe
                     owner=owner,
                     group=group,
                     is_world_writable=is_world_writable,
+                    is_dir=is_dir,
                 )
             )
         else:
             warnings.append(
                 ParseWarning(
-                    section_name="critical_perms",
+                    section_name=section_name,
                     message=f"Unparseable file permission line on line {line_num}",
                     raw_line=line,
                 )

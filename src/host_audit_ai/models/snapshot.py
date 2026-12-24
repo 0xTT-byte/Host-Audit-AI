@@ -128,6 +128,7 @@ class FilePermCheck(BaseModel):
     owner: str = ""
     group: str = ""
     is_world_writable: bool = False
+    is_dir: bool | None = None
 
 
 class SysctlEntry(BaseModel):

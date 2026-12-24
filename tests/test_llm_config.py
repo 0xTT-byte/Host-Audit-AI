@@ -134,3 +134,46 @@ def test_load_llm_config_missing_explicit_file(tmp_path: Path) -> None:
         load_llm_config(config_path=tmp_path / "does_not_exist.yaml")
 
     assert isinstance(LLMConfig().stream, bool)
+
+
+def test_phase4_hosted_provider_base_url_and_multi_fence_parsing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify hosted BYOM clears Ollama base_url, XDG isolation, and multi-fence JSON parsing."""
+    from pydantic import ValidationError
+
+    from host_audit_ai.crew.llm import load_llm_config, parse_structured_output
+    from host_audit_ai.models.triage import RemediationArtifact, Stage3Plan
+
+    # Isolated XDG_CONFIG_HOME with no llm.yaml must not fall back to ~/.config
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg"))
+    monkeypatch.delenv("HOST_AUDIT_LLM_CONFIG", raising=False)
+    monkeypatch.delenv("HOST_AUDIT_LLM_MODEL", raising=False)
+    monkeypatch.delenv("HOST_AUDIT_LLM_BASE_URL", raising=False)
+
+    hosted = load_llm_config(cli_overrides={"model": "openai/gpt-4o"})
+    assert hosted.model == "openai/gpt-4o"
+    assert hosted.base_url is None
+
+    # Explicit base_url still works for hosted models (e.g. LiteLLM proxy)
+    proxied = load_llm_config(
+        cli_overrides={"model": "openai/gpt-4o", "base_url": "https://proxy.internal/v1"}
+    )
+    assert proxied.base_url == "https://proxy.internal/v1"
+
+    # Earlier non-JSON bash code fence must not discard subsequent valid JSON
+    raw_reply = (
+        "<think>Drafting bash snippet</think>\n"
+        "```bash\nchmod 600 /etc/shadow\n```\n"
+        '{"executive_summary": "Hardened shadow permissions.", "artifacts": []}\n'
+    )
+    parsed = parse_structured_output(raw_reply, Stage3Plan)
+    assert parsed.executive_summary == "Hardened shadow permissions."
+
+    # RemediationArtifact rejects path traversal filenames at model level
+    with pytest.raises(ValidationError):
+        RemediationArtifact(
+            filename="../evil.sh",
+            language="bash",
+            summary="traversal attempt",
+        )

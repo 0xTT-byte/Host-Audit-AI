@@ -39,7 +39,7 @@ rules:
   EXP-002:
     enabled: true
     params:
-      critical_ports: [2375, 2376, 3306, 5432, 6379, 9200, 27017, 11211]
+      critical_ports: [2375, 2376, 3306, 3307, 5432, 6379, 9200, 27017, 11211]
   FW-001:
     enabled: true
   FW-002:

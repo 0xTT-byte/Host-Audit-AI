@@ -26,10 +26,12 @@ def check_shadow_file_perms(snapshot: HostSnapshot, params: dict[str, Any]) -> l
         if perm.path in ("/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-"):
             if perm.path in seen_paths:
                 continue
-            # Permissible modes: 0000, 0640, 0400, 0600
+            # Permissible modes: 0000, 0400, 0600, 0640 (no other bits, no group write/exec)
             mode_int = int(perm.permissions, 8) if perm.permissions.isdigit() else 0
+            bad_owner = bool(perm.owner) and perm.owner not in ("root", "0")
+            bad_group = bool(perm.group) and perm.group not in ("root", "shadow", "0", "42")
             is_overly_permissive = (
-                (mode_int & 0o007) != 0 or (mode_int & 0o044) == 0o044 or perm.is_world_writable
+                (mode_int & 0o037) != 0 or perm.is_world_writable or bad_owner or bad_group
             )
             if is_overly_permissive or (mode_int > 0o640):
                 seen_paths.add(perm.path)
@@ -83,16 +85,16 @@ def check_critical_config_writable(snapshot: HostSnapshot, params: dict[str, Any
     for perm in snapshot.file_permissions:
         if perm.path in critical_files and perm.path not in seen_paths:
             mode_int = int(perm.permissions, 8) if perm.permissions.isdigit() else 0
-            if (mode_int & 0o002) != 0 or perm.is_world_writable:
+            is_world = (mode_int & 0o002) != 0 or perm.is_world_writable
+            is_group = (mode_int & 0o020) != 0
+            if is_world or is_group:
                 seen_paths.add(perm.path)
+                scope = "world-writable" if is_world else "group-writable"
                 fp = compute_fingerprint("FS-002", perm.path, "world_writable_critical")
                 findings.append(
                     Finding(
                         rule_id="FS-002",
-                        title=(
-                            f"Critical file '{perm.path}' is world-writable "
-                            f"(mode {perm.permissions})"
-                        ),
+                        title=(f"Critical file '{perm.path}' is {scope} (mode {perm.permissions})"),
                         severity=Severity.CRITICAL,
                         category="filesystem",
                         target=perm.path,
@@ -130,6 +132,9 @@ def check_world_writable_sticky_bit(
     findings: list[Finding] = []
     seen_paths: set[str] = set()
     for perm in snapshot.file_permissions:
+        # Skip known non-directory regular files/sockets/symlinks
+        if perm.is_dir is False:
+            continue
         # If mode ends with 2, 3, 6, 7 and sticky bit (1xxx in octal) is absent
         if perm.is_world_writable and perm.path not in seen_paths:
             mode_int = int(perm.permissions, 8) if perm.permissions.isdigit() else 0

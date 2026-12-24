@@ -217,3 +217,45 @@ def test_sanitizer_ignores_standard_distro_user_and_distro_names() -> None:
     assert items
     for item in items:
         assert item.os_distro.startswith("ubuntu")
+
+
+def test_sanitizer_allows_4part_distro_versions_and_short_usernames() -> None:
+    """Regression test: 4-part Ubuntu versions and short usernames must not false-positive."""
+    from host_audit_ai.models.snapshot import PackageInfo
+
+    _, env = OfflineTransport(FIXTURES_DIR / "ubuntu_vulnerable.raw").collect()
+    snapshot = parse_envelope(env)
+    snapshot.packages.insert(
+        0,
+        PackageInfo(name="linux-image-generic", version="6.8.0.45.45", architecture="amd64"),
+    )
+    snapshot.packages.insert(
+        0,
+        PackageInfo(name="mysql-server", version="1:8.0.39.1-1ubuntu1", architecture="amd64"),
+    )
+    snapshot.users.append(
+        UserAccount(  # noqa: S604
+            username="open",
+            uid=1005,
+            gid=1005,
+            home="/home/open",
+            shell="/bin/bash",
+        )
+    )
+    report = evaluate(snapshot, load_baseline())
+
+    # Must not raise SanitizationLeakError on 6.8.0.45.45 or user 'open' vs 'openssh-server'
+    items = build_sanitized_queries(report, snapshot, max_items=30)
+    assert items
+    assert any(i.service_name == "openssh-server" for i in items)
+
+    # Standalone IPv4 literal in package_version must still be rejected
+    forged_ip = SanitizedQueryItem(
+        service_name="openssh-server",
+        package_version="10.20.30.40",
+        os_distro="ubuntu 22.04",
+        kernel_version="6.8.0",
+        rule_id="SSH-001",
+    )
+    with pytest.raises(SanitizationLeakError):
+        assert_no_host_leakage([forged_ip], set())

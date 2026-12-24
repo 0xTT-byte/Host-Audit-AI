@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import ipaddress
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -57,8 +58,8 @@ class LocalTransport:
         except Exception as e:
             raise CollectorTransportError(f"Local collection execution failed: {e}") from e
 
-        if proc.returncode != 0 and not proc.stdout:
-            err_msg = proc.stderr.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
             raise CollectorTransportError(
                 f"Local collector failed with exit code {proc.returncode}: {err_msg}"
             )
@@ -88,16 +89,43 @@ class SSHTarget:
         if "@" in raw:
             username, raw = raw.split("@", 1)
 
-        if ":" in raw:
-            raw, port_str = raw.rsplit(":", 1)
+        if raw.startswith("["):
+            end_bracket = raw.find("]")
+            if end_bracket == -1:
+                raise ValueError(f"Malformed IPv6 SSH host: '{raw}'")
+            hostname = raw[1:end_bracket]
+            remainder = raw[end_bracket + 1 :]
+            try:
+                ipaddress.ip_address(hostname)
+            except ValueError:
+                raise ValueError(f"Invalid IPv6 SSH hostname: '{hostname}'") from None
+            if remainder:
+                if not remainder.startswith(":"):
+                    raise ValueError(f"Invalid SSH URI suffix after IPv6 host: '{remainder}'")
+                port_str = remainder[1:]
+                try:
+                    port = int(port_str)
+                    if not (1 <= port <= 65535):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"Invalid SSH port: '{port_str}'") from None
+        elif raw.count(":") > 1:
+            # Bare IPv6 address without port (e.g. ssh://2001:db8::1)
+            try:
+                ipaddress.ip_address(raw)
+            except ValueError:
+                raise ValueError(f"Invalid IPv6 SSH hostname: '{raw}'") from None
+            hostname = raw
+        elif ":" in raw:
+            hostname, port_str = raw.rsplit(":", 1)
             try:
                 port = int(port_str)
                 if not (1 <= port <= 65535):
                     raise ValueError
             except ValueError:
                 raise ValueError(f"Invalid SSH port: '{port_str}'") from None
-
-        hostname = raw
+        else:
+            hostname = raw
         if not hostname:
             raise ValueError("Missing hostname in SSH URI")
 
@@ -192,14 +220,17 @@ class SSHTransport:
                 f"SSH command execution failed for {self.target.hostname}: {e}"
             ) from e
 
-        if proc.returncode != 0 and not proc.stdout:
+        if proc.returncode != 0:
             err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
             raise CollectorTransportError(
                 f"SSH collection failed (exit code {proc.returncode}): {err_msg}"
             )
 
         user_prefix = f"{self.target.username}@" if self.target.username else ""
-        dest_uri = f"ssh://{user_prefix}{self.target.hostname}"
+        host_fmt = (
+            f"[{self.target.hostname}]" if ":" in self.target.hostname else self.target.hostname
+        )
+        dest_uri = f"ssh://{user_prefix}{host_fmt}"
         if self.target.port:
             dest_uri += f":{self.target.port}"
 

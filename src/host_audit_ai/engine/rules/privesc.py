@@ -9,14 +9,29 @@ from host_audit_ai.models.finding import Evidence, Finding, Severity, compute_fi
 from host_audit_ai.models.snapshot import HostSnapshot
 from host_audit_ai.parsers.fs_perms import GTFOBINS
 
-DANGEROUS_CAPS = {
-    "cap_setuid",
-    "cap_setgid",
-    "cap_sys_admin",
+DANGEROUS_CAPS = (
     "cap_dac_override",
-    "cap_sys_ptrace",
     "cap_dac_read_search",
-}
+    "cap_setgid",
+    "cap_setuid",
+    "cap_sys_admin",
+    "cap_sys_ptrace",
+)
+
+_INLINE_SUDO_TAGS = frozenset(
+    {
+        "NOPASSWD:",
+        "PASSWD:",
+        "NOEXEC:",
+        "EXEC:",
+        "SETENV:",
+        "NOSETENV:",
+        "LOG_INPUT:",
+        "NOLOG_INPUT:",
+        "LOG_OUTPUT:",
+        "NOLOG_OUTPUT:",
+    }
+)
 
 
 @RuleRegistry.register(
@@ -77,7 +92,13 @@ def check_sudo_gtfobins(snapshot: HostSnapshot, params: dict[str, Any]) -> list[
     findings: list[Finding] = []
     for rule in snapshot.sudo_rules:
         for cmd in rule.commands:
-            bin_name = cmd.split()[0].rsplit("/", 1)[-1] if cmd.split() else ""
+            tokens = cmd.split()
+            while tokens and tokens[0].upper() in _INLINE_SUDO_TAGS:
+                tokens = tokens[1:]
+            if not tokens or tokens[0].startswith("!"):
+                # Explicitly negated sudoers command (e.g. !/usr/bin/vim)
+                continue
+            bin_name = tokens[0].rsplit("/", 1)[-1]
             if bin_name in GTFOBINS:
                 target = f"sudoers:{rule.user_or_group}"
                 fp = compute_fingerprint("PRV-002", target, f"gtfobins:{bin_name}")
@@ -141,7 +162,7 @@ def check_unexpected_suid(snapshot: HostSnapshot, params: dict[str, Any]) -> lis
         if suid.path not in allowed_suid:
             bin_name = suid.path.rsplit("/", 1)[-1]
             is_gtfo = suid.known_gtfobins or (bin_name in GTFOBINS)
-            temp_dirs = ("/tmp", "/dev/shm", "/var/tmp", "/home")  # noqa: S108
+            temp_dirs = ("/tmp/", "/dev/shm/", "/var/tmp/", "/home/")  # noqa: S108
             is_in_temp = any(suid.path.startswith(d) for d in temp_dirs)
 
             sev = Severity.CRITICAL if (is_gtfo or is_in_temp) else Severity.HIGH
@@ -188,7 +209,8 @@ def check_dangerous_capabilities(snapshot: HostSnapshot, params: dict[str, Any])
         parts = cap_entry.split()
         if len(parts) >= 2:
             path = parts[0]
-            caps = parts[1].lower()
+            # Handle both modern `path cap_x=ep` and older libcap `path = cap_x+ep`
+            caps = " ".join(parts[1:]).lstrip("= ").lower()
             for dangerous in DANGEROUS_CAPS:
                 if dangerous in caps:
                     fp = compute_fingerprint("PRV-004", path, f"dangerous_cap:{dangerous}")

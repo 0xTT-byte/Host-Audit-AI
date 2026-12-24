@@ -237,3 +237,32 @@ def test_vulnerable_findings_have_unique_fingerprints_and_exact_diff_count() -> 
 
     delta = diff_runs(hard_report, vuln_report)
     assert len(delta.new) == len(vuln_report.findings)
+
+
+def test_save_run_idempotency_preserves_triage_runs_and_snapshot(tmp_path: Path) -> None:
+    """Re-saving an existing run must NOT cascade-delete linked triage_runs or snapshots."""
+    from host_audit_ai.models.snapshot import HostMetadata, HostSnapshot
+    from host_audit_ai.models.triage import TriageReport
+
+    db_file = tmp_path / "audit.db"
+    t0 = datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC)
+    report = _make_report(
+        "run-keep-triage", t0, [_make_finding("SSH-001", "sshd:root", Severity.HIGH)]
+    )
+    snap = HostSnapshot(collected_at=t0, metadata=HostMetadata(hostname="prod-1"))
+    triage = TriageReport(
+        run_id="run-keep-triage",
+        created_at=t0,
+        llm_model="ollama/test",
+        executive_summary="Verified SSH finding.",
+    )
+
+    with AuditStore(db_path=db_file) as store:
+        store.save_run(report, snapshot=snap)
+        store.save_triage(triage)
+        assert len(store.get_triage_runs("run-keep-triage")) == 1
+
+        # Re-save the same run without snapshot: must preserve both triage_runs and snapshot
+        store.save_run(report, snapshot=None)
+        assert len(store.get_triage_runs("run-keep-triage")) == 1
+        assert store.get_snapshot("run-keep-triage") is not None

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "host-audit-ai"
-version = "1.0.0"
+version = "1.1.0"
 description = "Agentless Linux & Docker host security auditing tool with deterministic baseline diffing and local AI triage"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -26,6 +26,7 @@ crew = [
 ]
 dev = [
     "pytest>=8.0",
+    "playwright>=1.48",
     "ruff>=0.6",
     "mypy>=1.11",
     "types-PyYAML>=6.0",
@@ -54,7 +55,7 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["crewai", "crewai.*"]
+module = ["crewai", "crewai.*", "playwright", "playwright.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

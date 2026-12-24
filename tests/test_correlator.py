@@ -131,3 +131,75 @@ def test_severity_escalation_on_public_listener_to_root() -> None:
 
     assert len(chains) == 1
     assert chains[0].severity == Severity.HIGH
+
+
+def test_correlator_cron_exact_match_and_no_sudoers_prefix_collision() -> None:
+    """Verify cron command matching and prevent sudoers:adm matching sudoers:admin."""
+    from datetime import UTC, datetime
+
+    from host_audit_ai.models.finding import Evidence, Finding, compute_fingerprint
+    from host_audit_ai.models.snapshot import CronEntry, HostMetadata, HostSnapshot
+
+    snap = HostSnapshot(
+        collected_at=datetime(2026, 12, 24, tzinfo=UTC),
+        metadata=HostMetadata(hostname="cron-host"),
+        cron_entries=[
+            CronEntry(
+                schedule="0 * * * *",
+                user="adm",
+                command="/usr/bin/benign.sh",
+                source_file="/etc/crontab",
+            ),
+            CronEntry(
+                schedule="*/5 * * * *",
+                user="adm",
+                command="/tmp/evil.sh",  # noqa: S108
+                source_file="/etc/crontab",
+            ),
+        ],
+    )
+    f_cron = Finding(
+        rule_id="CRN-001",
+        title="Cron untrusted",
+        severity=Severity.HIGH,
+        category="cron",
+        target="/etc/crontab:adm",
+        key_attribute="untrusted_cron_path",
+        expected="Standard paths",
+        actual="/tmp/evil.sh",  # noqa: S108
+        evidence=[Evidence(source_section="cron", snippet="/tmp/evil.sh")],  # noqa: S108
+        fingerprint=compute_fingerprint("CRN-001", "/etc/crontab:adm", "untrusted_cron:/tmp/"),
+    )
+    f_temp = Finding(
+        rule_id="IOC-003",
+        title="Temp exec",
+        severity=Severity.HIGH,
+        category="ioc",
+        target="/tmp/evil.sh",  # noqa: S108
+        key_attribute="temp_executable",
+        expected="No temp executables",
+        actual="/tmp/evil.sh",  # noqa: S108
+        evidence=[Evidence(source_section="ioc_surface", snippet="/tmp/evil.sh")],  # noqa: S108
+        fingerprint=compute_fingerprint(
+            "IOC-003",
+            "/tmp/evil.sh",  # noqa: S108
+            "temp_executable",
+        ),
+    )
+    f_sudo_admin = Finding(
+        rule_id="PRV-001",
+        title="Admin sudo",
+        severity=Severity.CRITICAL,
+        category="privesc",
+        target="sudoers:admin",
+        key_attribute="nopasswd_all",
+        expected="Password required",
+        actual="admin ALL=(ALL) NOPASSWD: ALL",
+        evidence=[Evidence(source_section="sudoers", snippet="admin")],
+        fingerprint=compute_fingerprint("PRV-001", "sudoers:admin", "nopasswd_all"),
+    )
+
+    chains = correlate_exposures(snap, [f_cron, f_temp, f_sudo_admin])
+    assert len(chains) == 1
+    assert f_temp.fingerprint in chains[0].related_finding_fingerprints
+    assert f_sudo_admin.fingerprint not in chains[0].related_finding_fingerprints
